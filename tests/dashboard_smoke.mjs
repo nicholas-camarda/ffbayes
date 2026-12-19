@@ -1,20 +1,36 @@
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { withFixture } from './browser_fixture.mjs';
 
-const testsDir = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(testsDir, '..');
-const canonicalSmoke = resolve(repoRoot, 'tests/test_draft_2026_dashboard_browser.mjs');
-
-const result = spawnSync(process.execPath, [canonicalSmoke], {
-  cwd: repoRoot,
-  env: process.env,
-  stdio: 'inherit',
-});
-
-if (result.error) {
-  console.error(result.error);
-  process.exit(1);
+for (const [scenario, action, expected] of [
+  ['early exit', 'sys.exit(3)', /exited before reporting a port \(3\)/],
+  ['invalid port', 'print("PORT=65536", flush=True)', /Invalid fixture port/],
+  ['timeout', 'pass', /Timed out waiting/],
+  ['launch failure', 'print("PORT=1234", flush=True)', /test launch failed/],
+]) {
+  test(`Fixture cleanup after ${scenario}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ffbayes-launch-'));
+    const script = join(root, 'fixture.py');
+    try {
+      writeFileSync(script, `import os, sys, time
+from pathlib import Path
+Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))
+${action}
+time.sleep(30)
+`);
+      await assert.rejects(withFixture(script, () => {
+        throw new Error('test launch failed');
+      }, scenario === 'timeout' ? 1000 : 10000), expected);
+      const pid = Number(readFileSync(join(root, 'fixture.pid'), 'utf8'));
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 }
 
-process.exit(result.status ?? 1);
+test('Interactive draft', () => import('./test_draft_2026_dashboard_browser.mjs'));
+test('Hostile text', () => import('./test_draft_2026_dashboard_hostile.mjs'));

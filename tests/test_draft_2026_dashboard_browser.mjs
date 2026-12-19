@@ -1,28 +1,6 @@
-import process from 'node:process';
-import readline from 'node:readline';
-import { spawn } from 'node:child_process';
-import { chromium } from 'playwright';
+import { withDashboard } from './browser_fixture.mjs';
 
-const python = process.env.PYTHON || 'python';
-const serverProcess = spawn(python, ['tests/serve_draft_2026_fixture.py'], {
-  cwd: process.cwd(),
-  env: { ...process.env, PYTHONPATH: 'src:tests' },
-  stdio: ['ignore', 'pipe', 'inherit'],
-});
-const lines = readline.createInterface({ input: serverProcess.stdout });
-const port = await new Promise((resolve, reject) => {
-  const timeout = setTimeout(() => reject(new Error('Timed out waiting for fixture service')), 10000);
-  lines.on('line', (line) => {
-    if (line.startsWith('PORT=')) {
-      clearTimeout(timeout);
-      resolve(Number(line.slice('PORT='.length)));
-    }
-  });
-  serverProcess.once('error', reject);
-});
-
-const browser = await chromium.launch({ headless: true });
-try {
+await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const consoleErrors = [];
   page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
@@ -113,7 +91,4 @@ try {
 
   if (consoleErrors.length) throw new Error(`Browser console errors: ${consoleErrors.join('; ')}`);
   console.log('2026 interactive dashboard browser smoke passed');
-} finally {
-  await browser.close();
-  serverProcess.kill('SIGTERM');
-}
+});
