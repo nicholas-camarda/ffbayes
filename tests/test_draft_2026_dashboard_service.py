@@ -647,3 +647,178 @@ def test_signed_defense_id_survives_actions_restart_and_snapshot(service):
         {'profile_id': profile_id, 'action': {'type': 'undo'}}
     )
     assert undone['runtime_state']['your_ids'] == []
+
+
+def _restart(service):
+    return DashboardService(
+        service.fresh_inputs, list(service.profiles.values()),
+        project_root=service.project_root, run_root=service.run_root / 'resumed',
+        code_revision=service.code_revision,
+    )
+
+
+def _record(player_id, disposition='taken'):
+    return {'type': 'record', 'player_id': int(player_id), 'disposition': disposition}
+
+
+def test_rewind_never_replaces_or_duplicates_confirmed_picks(service):
+    request = {'profile_id': 'bill'}
+    first, second = service.fresh_inputs.players['espn_id'].head(2)
+    service.handle_action({**request, 'action': _record(first)})
+    service.handle_board({**request, 'current_pick': 9})
+    service.handle_action({**request, 'action': _record(second, 'mine')})
+    service.handle_action({**request, 'action': {'type': 'queue', 'player_id': int(first)}})
+    before = service.handle_board(request)['runtime_state']
+    for pick in (9, 6, 1):
+        with pytest.raises(DashboardRequestError, match='Undo last pick'):
+            service.handle_board({**request, 'current_pick': pick})
+        with pytest.raises(DashboardRequestError, match='Undo last pick'):
+            service.handle_action({**request, 'action': {'type': 'sync', 'current_pick': pick}})
+    assert service.handle_board(request)['runtime_state'] == before
+    resumed = _restart(service)
+    assert resumed.handle_board(request)['runtime_state'] == before
+    undone = resumed.handle_action({**request, 'action': {'type': 'undo'}})
+    assert undone['current_pick'] == 9
+    assert undone['runtime_state']['queue_ids'] == [int(first)]
+    resumed.handle_board({**request, 'current_pick': 5})
+    corrected = resumed.handle_action({**request, 'action': _record(first, 'mine')})
+    assert corrected['current_pick'] == 5
+    assert corrected['runtime_state']['actions'] == [
+        {'pick': 1, 'player_id': int(first), 'disposition': 'mine'}
+    ]
+
+
+@pytest.mark.parametrize('fault', ['duplicate_pick', 'out_of_order', 'future_pick', 'duplicate_player'])
+def test_conflicting_history_blocks_restore_and_export_without_overwriting(service, fault):
+    request = {'profile_id': 'bill'}
+    for player_id in service.fresh_inputs.players['espn_id'].head(2):
+        board = service.handle_action({**request, 'action': _record(player_id)})
+    checkpoint = service.checkpoint_root / '2026-bill.json'
+    saved = json.loads(checkpoint.read_text())
+    history = saved['runtime_state']['actions']
+    if fault == 'duplicate_pick':
+        history[1]['pick'] = 1
+    elif fault == 'out_of_order':
+        history.reverse()
+    elif fault == 'future_pick':
+        history[1]['pick'] = 3
+    else:
+        history[1]['player_id'] = history[0]['player_id']
+    raw = json.dumps(saved)
+    checkpoint.write_text(raw)
+    resumed = _restart(service)
+    with pytest.raises(DashboardBlockedError, match='history'):
+        resumed.write_snapshot(request)
+    assert checkpoint.read_text() == raw
+    assert resumed.handle_board({'profile_id': 'family'})['current_pick'] == 1
+    board['runtime_state']['actions'] = history
+    board['provenance']['state_sha256'] = dashboard_app._sha256_json(board['runtime_state'])
+    with pytest.raises(dashboard_app.OutputProvenanceError):
+        validate_output_provenance(board)
+
+
+def test_stale_tab_cannot_undo_resync_reset_or_change_the_newest_pick(service):
+    request = {'profile_id': 'bill'}
+    players = service.fresh_inputs.players['espn_id'].head(2).tolist()
+    old = service.handle_board(request)
+    stale = {**request, 'revision': old['persistence']['revision']}
+    fresh = service.handle_action({**request, 'action': _record(players[0])})
+    for action in [
+        {'type': 'undo'}, {'type': 'reset', 'confirm': True},
+        {'type': 'queue', 'player_id': int(players[1])},
+        _record(players[0], 'mine'), _record(players[1]),
+    ]:
+        with pytest.raises(DashboardRequestError, match='Reload'):
+            service.handle_action({**stale, 'action': action})
+    with pytest.raises(DashboardRequestError, match='Reload'):
+        service.handle_board({**stale, 'current_pick': 8})
+    assert _restart(service).handle_board(request)['runtime_state'] == fresh['runtime_state']
+    latest = {**request, 'revision': fresh['persistence']['revision']}
+    changed = service.handle_action({**latest, 'action': _record(players[1])})
+    assert changed['current_pick'] == 3
+    with pytest.raises(DashboardRequestError, match='Reload'):
+        service.write_snapshot(latest)
+    with pytest.raises(DashboardRequestError, match='Reload'):
+        service.handle_action({**latest, 'action': _record(players[1])})
+    assert service.handle_board(request)['runtime_state'] == changed['runtime_state']
+
+
+def test_last_turn_missing_slot_and_completed_draft_are_distinct(service):
+    request = {'profile_id': 'bill'}
+    profile = service.profiles['bill']
+    final = profile.total_draft_picks()
+    # Choose the slot that drafts first in the final round.
+    slot = 1 if profile.active_roster_size() % 2 else profile.team_count
+    my_last = final - profile.team_count + 1
+    first, second = service.fresh_inputs.players['espn_id'].head(2)
+    late = service.handle_board({**request, 'current_pick': my_last})
+    assert late['decision_table'][0]['recommendation'] == 'slot_required'
+    turn = service.handle_board({**request, 'draft_slot': slot})
+    assert turn['next_pick'] is None
+    assert turn['decision_table'][0]['recommendation'] == 'last_turn'
+    waiting = service.handle_board({**request, 'current_pick': final})
+    assert waiting['decision_table'][0]['recommendation'] == 'no_later_pick'
+    assert waiting['analytics']['recommendation']['primary'] is None
+    complete = service.handle_action({**request, 'action': _record(first)})
+    assert complete['current_pick'] == final + 1
+    assert complete['analytics']['recommendation']['primary'] is None
+    assert complete['decision_table'][0]['recommendation'] in ('draft_complete', 'taken')
+    with pytest.raises(DashboardRequestError, match='complete'):
+        service.handle_action({**request, 'action': _record(second)})
+    resumed = _restart(service)
+    assert resumed.handle_action({**request, 'action': _record(first)})['current_pick'] == final + 1
+    fixed = resumed.handle_action({**request, 'action': _record(first, 'mine')})
+    assert fixed['current_pick'] == final + 1
+    assert fixed['runtime_state']['your_ids'] == [int(first)]
+    assert resumed.handle_action({**request, 'action': {'type': 'undo'}})['current_pick'] == final
+
+
+
+def test_blocked_session_cannot_reset_a_repaired_checkpoint(service):
+    request = {'profile_id': 'bill'}
+    player = service.fresh_inputs.players['espn_id'].iloc[0]
+    service.handle_action({**request, 'action': _record(player)})
+    checkpoint = service.checkpoint_root / '2026-bill.json'
+    saved = checkpoint.read_bytes()
+    checkpoint.write_bytes(b'{incomplete')
+    blocked = _restart(service)
+    assert blocked.status_payload()['persistence']['bill']['status'] == 'blocked'
+    checkpoint.write_bytes(saved)
+    with pytest.raises(DashboardPersistenceError, match='changed in another'):
+        blocked.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert checkpoint.read_bytes() == saved
+
+
+def test_confirmed_reset_can_archive_unreadable_history(service):
+    request = {'profile_id': 'bill'}
+    service.handle_board({**request, 'current_pick': 8})
+    path = service.checkpoint_root / '2026-bill.json'
+    broken = b'{interrupted'
+    path.write_bytes(broken)
+    blocked = _restart(service)
+    payload = blocked.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert payload['current_pick'] == 1
+    (archive,) = (service.checkpoint_root / 'archive').glob('*-2026-bill.json')
+    assert archive.read_bytes() == broken
+    assert _restart(service).handle_board(request)['current_pick'] == 1
+
+
+def test_interrupted_reset_never_leaves_a_gap_in_the_active_save(service, monkeypatch):
+    request = {'profile_id': 'bill'}
+    service.handle_board({**request, 'current_pick': 7})
+    path = service.checkpoint_root / '2026-bill.json'
+    saved = path.read_bytes()
+    replace_file = dashboard_app.os.replace
+
+    def interrupt_before_commit(src, dst):
+        if dst == path:
+            assert path.read_bytes() == saved
+            raise OSError('interrupted replacement')
+        replace_file(src, dst)
+
+    monkeypatch.setattr(dashboard_app.os, 'replace', interrupt_before_commit)
+    with pytest.raises(DashboardPersistenceError, match='interrupted replacement'):
+        service.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert path.read_bytes() == saved
+    assert service.handle_board(request)['current_pick'] == 7
+    assert _restart(service).handle_board(request)['current_pick'] == 7

@@ -254,6 +254,19 @@ def calculate_replacement_levels(
     }
 
 
+def timing_status(profile: LeagueProfile, current_pick: int, next_pick: int | None) -> str:
+    """Explain a missing availability estimate without changing its value."""
+    if current_pick > profile.total_draft_picks():
+        return 'draft_complete'
+    if profile.draft_slot is None:
+        return 'slot_required'
+    if next_pick is not None:
+        return 'active'
+    if current_pick == 1 or next_snake_pick(current_pick - 1, profile) == current_pick:
+        return 'last_turn'
+    return 'no_later_pick'
+
+
 def next_snake_pick(current_pick: int, profile: LeagueProfile) -> int | None:
     """Return the user's next pick strictly after the current overall pick.
 
@@ -461,7 +474,7 @@ def build_draft_board(
     frame['board_rank'] = np.arange(1, len(frame) + 1)
     frame['recommendation'] = np.where(
         frame['availability_next_pick'].isna(),
-        'slot_required',
+        timing_status(profile, active_pick, next_pick),
         np.where(frame['availability_next_pick'] < 0.35, 'draft_now', 'can_wait'),
     )
     frame.loc[frame['roster_status'].eq('taken'), 'recommendation'] = 'taken'

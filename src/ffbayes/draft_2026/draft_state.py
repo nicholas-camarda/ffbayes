@@ -65,13 +65,17 @@ class DraftState:
 
         if not isinstance(self.actions, tuple):
             raise ValueError('actions must be an immutable tuple')
-        action_ids: list[int] = []
+        action_ids: set[int] = set()
+        previous_pick = 0
         for action in self.actions:
             if not isinstance(action, DraftAction):
                 raise ValueError('actions must contain DraftAction values')
             if action.player_id in action_ids:
                 raise ValueError('actions cannot record a player more than once')
-            action_ids.append(action.player_id)
+            if not previous_pick < action.pick < self.current_pick:
+                raise ValueError('Recorded picks must increase strictly and precede the current pick')
+            previous_pick = action.pick
+            action_ids.add(action.player_id)
 
         if not isinstance(self.queue_ids, tuple):
             raise ValueError('queue_ids must be an immutable tuple')
@@ -140,4 +144,9 @@ class DraftState:
     def sync_clock(self, current_pick: int) -> 'DraftState':
         """Manually set the clock while preserving all recorded actions."""
         _positive_integer(current_pick, 'current_pick')
+        if self.actions and current_pick <= self.actions[-1].pick:
+            raise ValueError(
+                f'Pick {self.actions[-1].pick} is already recorded. '
+                'Use Undo last pick before moving the clock back into recorded history.'
+            )
         return replace(self, current_pick=current_pick)

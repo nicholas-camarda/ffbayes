@@ -41,7 +41,9 @@ are not part of the public repository.
 1. Select the profile and confirm its read-only roster/scoring summary.
 2. Enter your draft slot (1 through the configured team count). A new board
    starts at overall pick 1; set Current overall pick only when joining late or
-   correcting synchronization, then choose **Sync clock**.
+   correcting synchronization, then choose **Sync clock**. You can move within
+   an unrecorded gap after the latest selection. To replace a pick, use
+   **Undo last pick** first. Moving the clock back cannot erase a pick.
 3. After each real selection, click **Taken** or **Mine**. The server records
    the selection at the current pick, advances exactly once, and recalculates
    the board and analytical panels. **Queue** adds/removes a target without
@@ -53,6 +55,11 @@ are not part of the public repository.
    comparative, roster, queue, freshness, and provenance panels as decision
    aids. Export a snapshot when you want a durable record of the validated
    state.
+
+If another tab changes the draft, reload before trying again. Confirm the
+latest pick and roster before repeating an action. A rejected clock change
+leaves your saved picks intact. **Draft complete** stops new selections.
+You can still correct ownership, undo a pick or save a snapshot.
 
 The board autosaves each clock change, queue update, selection, correction, and
 undo to a season/profile checkpoint outside the timestamped run directory. A

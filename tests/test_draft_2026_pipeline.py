@@ -248,6 +248,25 @@ def test_dashboard_payload_contains_runtime_state_and_stable_player_ids() -> Non
     assert payload['runtime_state']['taken_ids'] == [202]
     assert payload['provenance']['state_sha256']
     validate_output_provenance(payload)
+    assert payload.pop('timing_status') == 'active'
+    # Timing labels are derived. Valid v1 exports remain readable without the label.
+    assert 'Player' in render_dashboard_html(payload)
+    payload['timing_status'] = 'last_turn'
+    with pytest.raises(OutputProvenanceError, match='timing'):
+        validate_output_provenance(payload)
+
+
+@pytest.mark.parametrize('picks', [(1, 1), (3, 1), (1, 4)])
+def test_export_rejects_rehashed_pick_conflicts(picks):
+    board = _payload_board()
+    for action, pick in zip(board.attrs['runtime_state']['actions'], picks):
+        action['pick'] = pick
+    source = {'season': 2026, 'sha256': 'fixture', 'fetched_at': '2026-08-22T12:00:00Z'}
+    with pytest.raises(OutputProvenanceError, match='history'):
+        build_dashboard_payload(
+            board, _profile(), source_manifest=source, roster_manifest=source,
+            coverage_report={'status': 'passed'}, code_revision='synthetic',
+        )
 
 
 def test_output_provenance_rejects_tampered_runtime_state() -> None:

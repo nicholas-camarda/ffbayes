@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -213,12 +214,15 @@ class DashboardService:
             raise DashboardPersistenceError(
                 'Checkpoint contains an invalid or unresolved queued player'
             )
-        state = DraftState(
-            draft_slot=raw_slot,
-            current_pick=raw_pick,
-            actions=tuple(actions),
-            queue_ids=tuple(queue_ids),
-        )
+        try:
+            state = DraftState(
+                draft_slot=raw_slot,
+                current_pick=raw_pick,
+                actions=tuple(actions),
+                queue_ids=tuple(queue_ids),
+            )
+        except ValueError as exc:
+            raise DashboardPersistenceError(f'Invalid checkpoint history. {exc}') from exc
         expected_taken = [action.player_id for action in actions if action.disposition == 'taken']
         expected_your = [action.player_id for action in actions if action.disposition == 'mine']
         for field, expected in (('taken_ids', expected_taken), ('your_ids', expected_your)):
@@ -231,14 +235,20 @@ class DashboardService:
 
     def _load_checkpoint(self, profile: LeagueProfile) -> DraftState | None:
         path = self._checkpoint_path(profile)
-        if not path.exists():
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
             self._checkpoint_baselines[profile.profile_id] = None
             return None
+        except OSError as exc:
+            raise DashboardPersistenceError(f'Could not read checkpoint {path.name}. {exc}') from exc
+        # Remember even invalid bytes. A reset must never overwrite a later repair.
+        self._checkpoint_baselines[profile.profile_id] = hashlib.sha256(raw).hexdigest()
         try:
-            value = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
+            value = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise DashboardPersistenceError(
-                f'Checkpoint {path.name} is unreadable; move it aside and retry: {exc}'
+                f'Checkpoint {path.name} is unreadable. Move it aside and retry. {exc}'
             ) from exc
         if not isinstance(value, Mapping):
             raise DashboardPersistenceError(f'Checkpoint {path.name} must be a JSON object')
@@ -261,158 +271,82 @@ class DashboardService:
             raise DashboardPersistenceError(
                 f'Checkpoint {path.name} runtime_state is missing or invalid'
             )
-        state = self._state_from_runtime(profile, runtime_state, self._known_ids())
-        self._checkpoint_baselines[profile.profile_id] = self._checkpoint_fingerprint(value)
-        return state
+        return self._state_from_runtime(profile, runtime_state, self._known_ids())
 
-    @staticmethod
-    def _checkpoint_fingerprint(value: Mapping[str, Any]) -> str:
-        return _sha256_json(
-            {
-                'schema_version': value.get('schema_version'),
-                'season': value.get('season'),
-                'profile_id': value.get('profile_id'),
-                'profile_sha256': value.get('profile_sha256'),
-                'runtime_state': value.get('runtime_state'),
-            }
-        )
-
-    @classmethod
-    def _read_checkpoint_digest(cls, path: Path) -> str | None:
-        if not path.exists():
-            return None
+    def _check_saved_revision(self, profile: LeagueProfile) -> None:
+        path = self._checkpoint_path(profile)
         try:
-            value = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            actual = None
+        except OSError as exc:
+            raise DashboardPersistenceError(f'Could not verify checkpoint {path.name}. {exc}') from exc
+        if profile.profile_id not in self._checkpoint_baselines or (
+            actual != self._checkpoint_baselines[profile.profile_id]
+        ):
             raise DashboardPersistenceError(
-                f'Checkpoint {path.name} changed or became unreadable while saving: {exc}'
-            ) from exc
-        if not isinstance(value, Mapping) or not isinstance(value.get('runtime_state'), Mapping):
-            raise DashboardPersistenceError(
-                f'Checkpoint {path.name} changed or became invalid while saving'
+                f'Checkpoint for {profile.league_name} changed in another dashboard session. '
+                'Restart the dashboard before continuing.'
             )
-        return cls._checkpoint_fingerprint(value)
 
     def _persistence_payload(self, profile_id: str) -> dict[str, Any]:
         status = dict(self._persistence_status.get(profile_id) or {'status': 'new'})
+        status['revision'] = self._checkpoint_baselines.get(profile_id) or 'new'
         status['checkpoint'] = str(self._checkpoint_path(self.profiles[profile_id]))
         return status
 
-    def _write_checkpoint(self, profile: LeagueProfile, state: DraftState) -> None:
-        """Atomically persist state while serializing writers across processes."""
+    def _write_checkpoint(
+        self, profile: LeagueProfile, state: DraftState, *, reset: bool = False
+    ) -> None:
+        """Commit exactly one revision, keeping the original readable until replacement."""
         path = self._checkpoint_path(profile)
         lock_path = self._checkpoint_lock_path(profile)
         try:
             self.checkpoint_root.mkdir(parents=True, exist_ok=True)
             with lock_path.open('a+', encoding='utf-8') as lock_handle:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-                expected_digest = self._checkpoint_baselines.get(profile.profile_id)
-                current_digest = self._read_checkpoint_digest(path)
-                if current_digest != expected_digest:
-                    raise DashboardPersistenceError(
-                        f'Checkpoint for {profile.league_name} changed in another dashboard '
-                        'session; reload before recording a new action'
-                    )
+                self._check_saved_revision(profile)
+                now = datetime.now(timezone.utc)
                 payload = {
                     'schema_version': CHECKPOINT_SCHEMA_VERSION,
                     'season': profile.season,
                     'profile_id': profile.profile_id,
                     'profile_sha256': _sha256_json(self.profiles[profile.profile_id].to_dict()),
-                    'saved_at': datetime.now(timezone.utc).isoformat(),
+                    'saved_at': now.isoformat(),
                     'runtime_state': self._runtime_state(state),
                 }
+                raw = (json.dumps(payload, indent=2, sort_keys=True) + '\n').encode('utf-8')
                 fd, temporary_name = tempfile.mkstemp(
-                    dir=self.checkpoint_root,
-                    prefix=f'.{path.name}.',
-                    suffix='.tmp',
+                    dir=self.checkpoint_root, prefix=f'.{path.name}.', suffix='.tmp'
                 )
                 try:
-                    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                        json.dump(payload, handle, indent=2, sort_keys=True)
-                        handle.write('\n')
+                    with os.fdopen(fd, 'wb') as handle:
+                        handle.write(raw)
                         handle.flush()
                         os.fsync(handle.fileno())
+                    archived = reset and path.exists()
+                    if archived:
+                        archive = self.checkpoint_root / 'archive'
+                        archive.mkdir(exist_ok=True)
+                        stamp = now.strftime('%Y%m%dT%H%M%S%fZ')
+                        # Keep both names until the fully written new file replaces the live one.
+                        os.link(path, archive / f'{stamp}-{path.name}')
                     os.replace(temporary_name, path)
                 finally:
                     if os.path.exists(temporary_name):
                         os.unlink(temporary_name)
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
         except (OSError, ValueError) as exc:
             raise DashboardPersistenceError(
                 f'Could not save draft state for {profile.league_name}: {exc}'
             ) from exc
+        message = 'Draft state saved'
+        if reset:
+            self._checkpoint_errors.pop(profile.profile_id, None)
+            message = 'New draft started; prior state archived' if archived else 'New draft started'
         self._persistence_status[profile.profile_id] = {
-            'status': 'saved',
-            'message': 'Draft state saved',
-            'saved_at': payload['saved_at'],
+            'status': 'saved', 'message': message, 'saved_at': payload['saved_at'],
         }
-        self._checkpoint_baselines[profile.profile_id] = self._checkpoint_fingerprint(payload)
-
-    def _archive_and_reset(self, profile: LeagueProfile) -> DraftState:
-        """Archive the active checkpoint, then safely persist a clean state."""
-        path = self._checkpoint_path(profile)
-        archive_root = self.checkpoint_root / 'archive'
-        lock_path = self._checkpoint_lock_path(profile)
-        archive_path: Path | None = None
-        try:
-            self.checkpoint_root.mkdir(parents=True, exist_ok=True)
-            with lock_path.open('a+', encoding='utf-8') as lock_handle:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-                if profile.profile_id not in self._checkpoint_errors:
-                    expected_digest = self._checkpoint_baselines.get(profile.profile_id)
-                    current_digest = self._read_checkpoint_digest(path)
-                    if current_digest != expected_digest:
-                        raise DashboardPersistenceError(
-                            f'Checkpoint for {profile.league_name} changed in another '
-                            'dashboard session; reload before starting a new draft'
-                        )
-                if path.exists():
-                    archive_root.mkdir(parents=True, exist_ok=True)
-                    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-                    archive_path = archive_root / f'{stamp}-{path.name}'
-                    os.replace(path, archive_path)
-                fresh = DraftState(draft_slot=profile.draft_slot)
-                try:
-                    payload = {
-                        'schema_version': CHECKPOINT_SCHEMA_VERSION,
-                        'season': profile.season,
-                        'profile_id': profile.profile_id,
-                        'profile_sha256': _sha256_json(self.profiles[profile.profile_id].to_dict()),
-                        'saved_at': datetime.now(timezone.utc).isoformat(),
-                        'runtime_state': self._runtime_state(fresh),
-                    }
-                    fd, temporary_name = tempfile.mkstemp(
-                        dir=self.checkpoint_root,
-                        prefix=f'.{path.name}.',
-                        suffix='.tmp',
-                    )
-                    try:
-                        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                            json.dump(payload, handle, indent=2, sort_keys=True)
-                            handle.write('\n')
-                            handle.flush()
-                            os.fsync(handle.fileno())
-                        os.replace(temporary_name, path)
-                    finally:
-                        if os.path.exists(temporary_name):
-                            os.unlink(temporary_name)
-                except Exception:
-                    if archive_path is not None and not path.exists():
-                        os.replace(archive_path, path)
-                    raise
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-        except (OSError, ValueError) as exc:
-            raise DashboardPersistenceError(
-                f'Could not start a new draft for {profile.league_name}: {exc}'
-            ) from exc
-        self._persistence_status[profile.profile_id] = {
-            'status': 'saved',
-            'message': 'New draft started; prior state archived',
-            'saved_at': payload['saved_at'],
-        }
-        self._checkpoint_errors.pop(profile.profile_id, None)
-        self._checkpoint_baselines[profile.profile_id] = self._checkpoint_fingerprint(payload)
-        return fresh
+        self._checkpoint_baselines[profile.profile_id] = hashlib.sha256(raw).hexdigest()
 
     def status_payload(self) -> dict[str, Any]:
         if self.blocked_error:
@@ -489,6 +423,8 @@ class DashboardService:
             raise DashboardRequestError(
                 'Client-owned draft arrays are not accepted; use /api/action'
             )
+        if 'revision' in request and request['revision'] != self._persistence_payload(profile_id)['revision']:
+            raise DashboardRequestError('The draft changed in another tab. Reload before retrying.')
         state = self._state[profile_id]
         if 'draft_slot' in request:
             raw_slot = request.get('draft_slot')
@@ -510,6 +446,12 @@ class DashboardService:
         if not 1 <= value <= profile.total_draft_picks() + 1:
             raise DashboardRequestError('current_pick is outside the configured draft')
         return value
+
+    def _sync_clock(self, profile: LeagueProfile, state: DraftState, pick: object) -> DraftState:
+        try:
+            return state.sync_clock(self._validate_pick(profile, pick))
+        except ValueError as exc:
+            raise DashboardRequestError(str(exc)) from exc
 
     def _validate_player_id(self, value: object) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or value == 0:
@@ -563,7 +505,7 @@ class DashboardService:
         with self._state_lock:
             profile, state = self._request_profile(request)
             if 'current_pick' in request:
-                state = state.sync_clock(self._validate_pick(profile, request['current_pick']))
+                state = self._sync_clock(profile, state, request['current_pick'])
             payload = self._render(profile, state)
             if any(key in request for key in ('draft_slot', 'current_pick')):
                 self._write_checkpoint(profile, state)
@@ -592,8 +534,8 @@ class DashboardService:
                     )
                 candidate = DraftState(draft_slot=profile.draft_slot)
                 payload = self._render(profile, candidate)
-                state = self._archive_and_reset(profile)
-                self._state[profile.profile_id] = state
+                self._write_checkpoint(profile, candidate, reset=True)
+                self._state[profile.profile_id] = candidate
                 payload['persistence'] = self._persistence_payload(profile.profile_id)
                 return payload
             if action_type == 'record':
@@ -601,13 +543,17 @@ class DashboardService:
                 disposition = action.get('disposition')
                 if disposition not in ('taken', 'mine'):
                     raise DashboardRequestError("disposition must be 'taken' or 'mine'")
+                if state.current_pick > profile.total_draft_picks() and not any(
+                    pick.player_id == player_id for pick in state.actions
+                ):
+                    raise DashboardRequestError('Draft complete. Use Undo last pick to change the final selection.')
                 state = state.record(player_id, disposition)
             elif action_type == 'queue':
                 state = state.toggle_queue(self._validate_player_id(action.get('player_id')))
             elif action_type == 'undo':
                 state = state.undo()
             elif action_type == 'sync':
-                state = state.sync_clock(self._validate_pick(profile, action.get('current_pick')))
+                state = self._sync_clock(profile, state, action.get('current_pick'))
             else:
                 raise DashboardRequestError('Unsupported action type')
             payload = self._render(profile, state)
@@ -617,7 +563,10 @@ class DashboardService:
             return payload
 
     def write_snapshot(self, request: Mapping[str, Any]) -> Path:
-        payload = self.handle_board(request)
+        with self._state_lock:
+            profile, _ = self._request_profile(request)
+            self._check_saved_revision(profile)
+            payload = self.handle_board(request)
         snapshot_dir = self.run_root / 'snapshots'
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
@@ -648,7 +597,7 @@ def _dashboard_html() -> str:
 <style>.market-guide{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:17px 0 18px}.guide-card{padding:11px 13px;border:1px solid #29445e;border-radius:10px;background:#0b192b}.guide-card strong{display:block;color:#f5fbff;font-size:.84rem}.guide-card p{margin:5px 0 0;color:#a9bfd5;font-size:.75rem;line-height:1.4}.guide-card.model{border-color:#38678c}.guide-card.market{border-color:#397b70}.guide-card.action{border-color:#82633c}.guide-kicker{display:block;margin-bottom:4px;color:#83b8ff;font-size:.66rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase}.guide-card.market .guide-kicker{color:#7de2c2}.guide-card.action .guide-kicker{color:#f3bf78}.explain-callout{display:flex;align-items:flex-start;gap:10px;padding:11px 13px;border:1px solid #31506b;border-radius:10px;background:#10253a;color:#c4d7e9;font-size:.8rem;line-height:1.45}.explain-callout strong{color:#fff;white-space:nowrap}@media(max-width:760px){.market-guide{grid-template-columns:1fr}.explain-callout{display:block}.explain-callout strong{display:block;margin-bottom:4px}}</style>
 <body><main><header class="app-header"><div><p class="eyebrow">Live draft assistant</p><h1>FFBayes 2026 Draft War Room</h1><p class="muted">A live, server-confirmed board for making the next pick with context.</p></div><div class="clock-hero"><p class="eyebrow">On the clock</p><strong id="current-pick-hero">Pick 1</strong><span id="next-pick-hero" class="muted">Next user pick —</span></div></header>
 <section id="blocked" class="blocked hidden" role="alert"></section><section id="ready" class="hidden">
-<div class="panel control-panel"><div class="controls"><label class="control">League<select id="league"></select></label><label class="control">Draft slot<input id="draft-slot" type="number" min="1"></label><label class="control">Current overall pick<input id="current-pick" type="number" min="1"></label><button id="sync-clock">Sync clock</button><button id="recalculate">Recalculate board</button><button id="undo">Undo last pick</button><button id="new-draft">Start new draft</button><button id="snapshot">Export snapshot</button></div><div class="status-line"><p id="league-settings" class="muted toolbar-note"></p><p id="status" class="toolbar-note"></p></div></div>
+<div class="panel control-panel"><div class="controls"><label class="control">League<select id="league"></select></label><label class="control">Draft slot<input id="draft-slot" type="number" min="1"></label><label class="control">Current overall pick<input id="current-pick" type="number" min="1"></label><button id="sync-clock">Sync clock</button><button id="recalculate">Recalculate board</button><button id="undo">Undo last pick</button><button id="new-draft">Start new draft</button><button id="snapshot">Export snapshot</button></div><div class="status-line"><p id="league-settings" class="muted toolbar-note"></p><p id="status" role="status" class="toolbar-note"></p></div></div>
 <div class="grid primary-grid"><section class="panel feature" id="recommendation-panel"><p class="recommendation-label">Best available now</p><h2>Recommendation</h2><div id="recommendation"></div></section><section class="panel" id="roster-panel"><h2>My roster</h2><div id="roster" class="list"></div><p id="roster-counts" class="muted small"></p></section><section class="panel" id="queue-panel"><h2>Queue</h2><div id="queue" class="list"></div></section></div>
 <section class="panel table-panel" id="board-panel"><div class="table-heading"><div><h2>Draft board</h2><p class="muted small">Use Taken or Mine to advance the server clock. Queue is a watchlist only.</p></div><span class="health-badge">Live board</span></div><div class="table-wrap"><table><thead><tr><th>Rank</th><th>Player</th><th>Pos</th><th>Proj</th><th>VOR</th><th>ADP</th><th>Survival</th><th>Action</th><th>State</th></tr></thead><tbody id="board"></tbody></table></div></section>
 <section class="panel full-panel" id="timing-frontier"><div class="analysis-heading"><div><p class="eyebrow">Decision timing</p><h2>Timing frontier</h2><p class="muted small">The visual tradeoff behind “draft now” versus “can wait.”</p></div><div class="legend"><span><i class="legend-dot vor"></i>VOR</span><span><i class="legend-dot survival"></i>Survival</span><span><i class="legend-dot regret"></i>Regret</span></div></div><div class="frontier-chart"><div class="frontier-header"><span>Player</span><span>Pick-now value</span><span>Next-pick survival</span><span>Projection gap</span></div><div id="frontier"></div></div></section>
@@ -656,28 +605,119 @@ def _dashboard_html() -> str:
 <section class="panel full-panel" id="comparative-explainer"><div class="analysis-heading"><div><p class="eyebrow">Market signal</p><h2>Market vs model</h2><p class="muted small">This is a confidence check, not a second recommendation.</p></div><div class="legend"><span><i class="legend-dot model"></i>Our model</span><span><i class="legend-dot market"></i>Draft market</span></div></div><div class="explain-callout"><strong>What is the gap?</strong><span>Blue is what this league’s scoring, roster rules, projections, and scarcity suggest. Green is where the public market is drafting the player. Close markers mean agreement; a wide gap means “investigate,” not “automatically override the recommendation.”</span></div><div class="market-guide"><div class="guide-card model"><span class="guide-kicker">Blue · our model</span><strong>League-aware math</strong><p>Converts projections using your scoring and accounts for replacement value, roster demand, and scarcity.</p></div><div class="guide-card market"><span class="guide-kicker">Green · draft market</span><strong>What other drafters do</strong><p>ADP is the average draft position from the current public market. It reflects consensus, news, and human judgment.</p></div><div class="guide-card action"><span class="guide-kicker">How to use it</span><strong>Use the gap as a question</strong><p>If the markers are close, ignore the panel. If they are far apart, keep the main recommendation unless you have a specific reason to change course.</p></div></div><div id="comparative-summary" class="comparative-summary"></div><div class="rank-axis"><span>1</span><span>Earlier</span><span>Later</span><span>50+</span></div><div id="comparative" class="comparative-chart"></div></section>
 <section class="panel full-panel" id="freshness-panel"><div class="panel-heading"><div><p class="eyebrow">Input status</p><h2>Data health</h2><p id="freshness" class="muted small health-summary"></p></div><span id="freshness-status" class="health-badge">Validated</span></div><div id="freshness-metrics" class="health-grid"></div><div id="source-list" class="source-list"></div><details id="provenance-details" class="provenance-details"><summary>View technical provenance</summary><pre id="provenance" class="muted small"></pre></details></section></section></main>
 <script>
-let leagues=[];let currentPayload=null;let refreshGeneration=0;let clockDirty=false;const $=id=>document.getElementById(id);const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);const esc=v=>String(v==null?'—':v);
+let leagues=[];let currentPayload=null;let pending=false;let clockDirty=false;const $=id=>document.getElementById(id);const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);const esc=v=>String(v==null?'—':v);
 function showBlocked(message){$('blocked').classList.remove('hidden');$('ready').classList.add('hidden');$('blocked').textContent='Dashboard blocked: '+message;}
 function selectedLeague(){return leagues.find(x=>x.profile_id===$('league').value);}
 function rememberedLeague(){try{return localStorage.getItem('ffbayes-profile')}catch(_){return null;}}
 function rememberLeague(profileId){try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
-function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots);$('league-settings').textContent=league.league_name+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
+function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.league_name+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
 function requestClock(){return{profile_id:$('league').value,draft_slot:$('draft-slot').value===''?null:Number($('draft-slot').value),current_pick:Number($('current-pick').value||1)};}
 async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw new Error(data.error||'Request failed');return data;}
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
 function item(row,extra){const node=document.createElement('div');node.className='list-item';node.textContent=row.name+' · '+row.position+' · score '+fmt(row.vor??row.contextual_score)+' · '+(extra||row.recommendation);return node;}
 function metric(label,value){const node=document.createElement('div');node.className='health-metric';const strong=document.createElement('strong');strong.textContent=value;const text=document.createElement('span');text.textContent=label;node.append(strong,text);return node;}
 function renderHealth(){const report=currentPayload.coverage_report||{};const provenance=currentPayload.provenance||{};const rows=Number(report.rows||currentPayload.decision_table?.length||0);const market=report.market_coverage==null?'—':fmt(Number(report.market_coverage)*100,0)+'%';const projectionCounts=Object.values(report.projection_counts||{}).map(Number);const projectionRows=projectionCounts.length?projectionCounts.reduce((a,b)=>a+b,0):rows;const date=currentPayload.generated_at?new Date(currentPayload.generated_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'—';$('freshness').textContent='Fresh '+rows+'-player board · generated '+date+' · season '+esc(report.season||'2026');const passed=report.status==='passed';$('freshness-status').textContent=passed?'Validated':'Blocked';$('freshness-status').className='health-badge '+(passed?'':'warn');const metrics=$('freshness-metrics');metrics.replaceChildren(metric('Validated players',rows),metric('Market / ADP coverage',market),metric('Projected player rows',projectionRows),metric('Source season',report.season||'—'));const sources=$('source-list');sources.replaceChildren();const manifests=provenance.source_manifests||[];const defaults=['Player pool','Roster status'];for(const [index,manifest] of manifests.entries()){const chip=document.createElement('span');chip.className='source-chip';const name=String(manifest.source||defaults[index]||'Public input').replaceAll('_',' ');chip.textContent=name+(manifest.cache_mode?' · '+manifest.cache_mode:'');sources.appendChild(chip);}if(!manifests.length){const chip=document.createElement('span');chip.className='source-chip';chip.textContent='Public inputs';sources.appendChild(chip);}$('provenance').textContent=JSON.stringify(provenance,null,2);}
-function laneLabel(lane){return lane==='pick_now'?'Draft now':lane==='wait'?'Can wait':'Slot required';}
-function metricCell(label,value,max,kind,formatter,unavailable=false){const cellNode=document.createElement('div');cellNode.className='metric-cell';const caption=document.createElement('span');caption.className='metric-caption';caption.textContent=label;const line=document.createElement('div');line.className='metric-line';const track=document.createElement('div');track.className='metric-track '+kind;const fill=document.createElement('i');if(unavailable){track.classList.add('unavailable');}else{fill.style.width=Math.max(0,Math.min(100,(Number(value)/max)*100))+'%';track.appendChild(fill);}const valueNode=document.createElement('span');valueNode.className='metric-value';valueNode.textContent=unavailable?'slot required':formatter(Number(value));line.append(track,valueNode);cellNode.append(caption,line);return cellNode;}
+function timingLabel(){
+  return {slot_required:'Draft slot required', last_turn:'Your last turn',
+    no_later_pick:'No later pick', draft_complete:'Draft complete', active:'Unavailable'}[currentPayload.timing_status];
+}
+function laneLabel(lane){return lane==='pick_now'?'Draft now':lane==='wait'?'Can wait':timingLabel();}
+function metricCell(label,value,max,kind,formatter,unavailable=false){const cellNode=document.createElement('div');cellNode.className='metric-cell';const caption=document.createElement('span');caption.className='metric-caption';caption.textContent=label;const line=document.createElement('div');line.className='metric-line';const track=document.createElement('div');track.className='metric-track '+kind;const fill=document.createElement('i');if(unavailable){track.classList.add('unavailable');}else{fill.style.width=Math.max(0,Math.min(100,(Number(value)/max)*100))+'%';track.appendChild(fill);}const valueNode=document.createElement('span');valueNode.className='metric-value';valueNode.textContent=unavailable?timingLabel():formatter(Number(value));line.append(track,valueNode);cellNode.append(caption,line);return cellNode;}
 function renderTiming(rows){const frontier=$('frontier');frontier.replaceChildren();const visible=rows.slice(0,12);const maxVor=Math.max(1,...visible.map(row=>Number(row.vor)||0));const maxRegret=Math.max(1,...visible.map(row=>Number(row.expected_regret)||0));for(const row of visible){const wrap=document.createElement('div');wrap.className='frontier-row';const player=document.createElement('div');player.className='frontier-player';const name=document.createElement('span');name.className='frontier-name';name.textContent='#'+esc(row.board_rank)+' · '+row.name;const subline=document.createElement('span');subline.className='frontier-subline';const pos=document.createElement('span');pos.textContent=row.position;const badge=document.createElement('span');badge.className='lane-badge '+String(row.lane||'unavailable').replace('_','-');badge.textContent=laneLabel(row.lane);subline.append(pos,badge);player.append(name,subline);const survivalMissing=row.availability_next_pick==null;wrap.append(player,metricCell('Pick-now value',row.vor,maxVor,'vor',value=>fmt(value),false),metricCell('Next-pick survival',row.availability_next_pick,1,'survival',value=>fmt(value*100,0)+'%',survivalMissing),metricCell('Projection gap',row.expected_regret,maxRegret,'regret',value=>fmt(value)));frontier.appendChild(wrap);}}
 function renderCliffs(rows){const cliffs=$('cliffs');cliffs.replaceChildren();const maxCliff=Math.max(1,...rows.map(row=>Number(row.strongest_cliff)||0));for(const row of rows){const card=document.createElement('article');card.className='cliff-card';const header=document.createElement('header');const position=document.createElement('strong');position.textContent=row.position;const available=document.createElement('span');available.textContent=esc(row.players_available)+' available';header.append(position,available);const bar=document.createElement('div');bar.className='cliff-bar';const fill=document.createElement('i');fill.style.width=Math.max(0,Math.min(100,(Number(row.strongest_cliff||0)/maxCliff)*100))+'%';bar.appendChild(fill);const footer=document.createElement('footer');footer.textContent=fmt(row.strongest_cliff)+' pt drop after '+esc(row.cliff_after_rank);card.append(header,bar,footer);cliffs.appendChild(card);}}
 function summaryChip(label,count,kind){const chip=document.createElement('span');chip.className='summary-chip '+kind;const strong=document.createElement('strong');strong.textContent=count;chip.append(strong,document.createTextNode(' '+label));return chip;}
 function renderComparative(rows){const comparative=$('comparative');comparative.replaceChildren();const outliers=rows.filter(row=>Math.abs(Number(row.rank_gap))>=3).slice(0,8);const modelEarly=outliers.filter(row=>Number(row.rank_gap)>0).length;const marketEarly=outliers.filter(row=>Number(row.rank_gap)<0).length;const summary=$('comparative-summary');summary.replaceChildren(summaryChip('model-early outliers',modelEarly,'model'),summaryChip('market-early outliers',marketEarly,'market'));const maxRank=Math.max(50,...outliers.flatMap(row=>[Number(row.model_rank)||0,Number(row.market_rank)||0]));for(const row of outliers){const wrap=document.createElement('div');wrap.className='comparative-row';const player=document.createElement('div');player.className='comparative-player';const name=document.createElement('strong');name.textContent=row.name;const info=document.createElement('span');info.textContent=row.position;const gap=document.createElement('span');const gapValue=Number(row.rank_gap);gap.className='gap-badge '+(gapValue<0?'market-early':'');gap.textContent=gapValue>0?'Model '+fmt(gapValue,0)+' earlier':'Market '+fmt(Math.abs(gapValue),0)+' earlier';info.append(document.createTextNode(' · '),gap);player.append(name,info);const visual=document.createElement('div');const track=document.createElement('div');track.className='rank-track';const modelMarker=document.createElement('span');modelMarker.className='rank-marker model';modelMarker.style.left=((Number(row.model_rank)-1)/(maxRank-1)*100)+'%';modelMarker.setAttribute('aria-label','Model '+fmt(row.model_rank,0));modelMarker.title='Model rank '+fmt(row.model_rank,0);const marketMarker=document.createElement('span');marketMarker.className='rank-marker market';marketMarker.style.left=((Number(row.market_rank)-1)/(maxRank-1)*100)+'%';marketMarker.setAttribute('aria-label','Market '+fmt(row.market_rank,0));marketMarker.title='Market rank '+fmt(row.market_rank,0);track.append(modelMarker,marketMarker);const values=document.createElement('div');values.className='rank-values';const modelValue=document.createElement('span');modelValue.className='model-value';const modelStrong=document.createElement('b');modelStrong.textContent=fmt(row.model_rank,0);modelValue.append(document.createTextNode('Model '),modelStrong);const marketValue=document.createElement('span');marketValue.className='market-value';const marketStrong=document.createElement('b');marketStrong.textContent=fmt(row.market_rank,0);marketValue.append(document.createTextNode('Market '),marketStrong);values.append(modelValue,marketValue);visual.append(track,values);wrap.append(player,visual);comparative.appendChild(wrap);}}
-function renderAnalytics(){const a=currentPayload.analytics||{};const rec=$('recommendation');rec.replaceChildren();const primary=a.recommendation&&a.recommendation.primary;if(primary){const title=document.createElement('div');title.className='metric';title.textContent=primary.name;rec.appendChild(title);const why=document.createElement('p');const survival=primary.availability_next_pick==null?'slot required':fmt(primary.availability_next_pick*100,0)+'%';why.textContent=primary.rationale+((currentPayload.runtime_state.your_ids||[]).length?' Roster utility '+fmt(primary.marginal_usable_points)+' ·':'')+' VOR '+fmt(primary.vor)+' · survival '+survival;rec.appendChild(why);}else rec.textContent='No available players.';const fallback=document.createElement('div');for(const row of (a.recommendation?.fallbacks||[]))fallback.appendChild(item(row,'fallback · projection gap '+fmt(row.expected_regret)));rec.appendChild(fallback);$('roster').replaceChildren(...(a.roster||[]).map(row=>item(row,'mine')));$('roster-counts').textContent=Object.entries(a.roster_position_counts||{}).map(([position,count])=>position+' '+count).join(' · ')||'No players recorded';$('queue').replaceChildren(...(a.queue||[]).map(row=>item(row,'queued')));renderTiming(a.timing_frontier||[]);renderCliffs(a.positional_cliffs||[]);renderComparative(a.comparative||[]);}
-function renderBoard(){const body=$('board');body.replaceChildren();if(!currentPayload)return;const queued=new Set(currentPayload.runtime_state.queue_ids||[]);const topIds=new Set(currentPayload.decision_table.slice(0,100).map(row=>row.espn_id));const visible=currentPayload.decision_table.filter(row=>topIds.has(row.espn_id)||row.roster_status==='mine'||row.roster_status==='taken'||queued.has(row.espn_id));for(const row of visible){const tr=document.createElement('tr');tr.dataset.playerId=String(row.espn_id);const status=row.roster_status||'available';tr.append(cell(row.board_rank),cell(row.name),cell(row.position),cell(fmt(row.projected_points)),cell(fmt(row.vor)),cell(fmt(row.adp)),cell(row.availability_next_pick==null?'slot required':fmt(Number(row.availability_next_pick)*100,0)+'%'));const actions=document.createElement('td');for(const [type,label] of [['taken','Taken'],['mine','Mine'],['queue',queued.has(row.espn_id)?'Unqueue':'Queue']]){const button=document.createElement('button');button.type='button';button.dataset.type=type;button.dataset.action=type;button.dataset.id=String(row.espn_id);button.textContent=label;actions.appendChild(button);if(type!=='queue')actions.appendChild(document.createTextNode(' '));}tr.appendChild(actions);const state=cell((queued.has(row.espn_id)?'queued · ':'')+status+' · '+row.recommendation);state.className=status==='mine'?'status-mine':status==='taken'?'status-taken':'';tr.appendChild(state);body.appendChild(tr);}const saved=currentPayload.persistence||{};const saveMessage=saved.message?' · '+saved.message:'';$('status').textContent='Current pick '+esc(currentPayload.current_pick)+' · next pick '+esc(currentPayload.next_pick)+' · '+currentPayload.decision_table.length+' validated players'+saveMessage;$('current-pick-hero').textContent='Pick '+esc(currentPayload.current_pick);$('next-pick-hero').textContent=currentPayload.next_pick==null?'No later user pick':'Next user pick '+esc(currentPayload.next_pick);renderHealth();renderAnalytics();}
-async function refresh(body=requestClock()){const generation=++refreshGeneration;const submittedClock=Object.prototype.hasOwnProperty.call(body,'draft_slot')||Object.prototype.hasOwnProperty.call(body,'current_pick');try{const payload=await post('/api/board',body);if(generation!==refreshGeneration)return;currentPayload=payload;setSettings(submittedClock);clockDirty=false;renderBoard();$('status').className='';}catch(error){if(generation!==refreshGeneration)return;$('status').textContent=error.message;$('status').className='notice';}}
-$('draft-slot').addEventListener('input',()=>{clockDirty=true;});$('current-pick').addEventListener('input',()=>{clockDirty=true;});$('league').addEventListener('change',()=>{rememberLeague($('league').value);clockDirty=false;currentPayload=null;refresh({profile_id:$('league').value});});$('sync-clock').addEventListener('click',()=>refresh());$('recalculate').addEventListener('click',()=>refresh());$('undo').addEventListener('click',async()=>{try{currentPayload=await post('/api/action',{profile_id:$('league').value,action:{type:'undo'}});clockDirty=false;setSettings(true);renderBoard();}catch(error){$('status').textContent=error.message;$('status').className='notice';}});$('new-draft').addEventListener('click',async()=>{if(!window.confirm('Start a new draft? The current saved state will be archived.'))return;try{currentPayload=await post('/api/action',{profile_id:$('league').value,action:{type:'reset',confirm:true}});clockDirty=false;setSettings(true);renderBoard();}catch(error){$('status').textContent=error.message;$('status').className='notice';}});$('snapshot').addEventListener('click',async()=>{try{const result=await post('/api/snapshot',requestClock());$('status').textContent='Snapshot written to '+result.path;}catch(error){$('status').textContent=error.message;$('status').className='notice';}});$('board').addEventListener('click',async event=>{const button=event.target.closest('button[data-type]');if(!button)return;const type=button.dataset.type;try{currentPayload=await post('/api/action',{profile_id:$('league').value,action:{type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'}});clockDirty=false;setSettings(true);renderBoard();}catch(error){$('status').textContent=error.message;$('status').className='notice';}});
+function renderAnalytics(){const a=currentPayload.analytics||{};const rec=$('recommendation');rec.replaceChildren();const primary=a.recommendation&&a.recommendation.primary;if(primary){const title=document.createElement('div');title.className='metric';title.textContent=primary.name;rec.appendChild(title);const why=document.createElement('p');const survival=primary.availability_next_pick==null?timingLabel():fmt(primary.availability_next_pick*100,0)+'%';why.textContent=primary.rationale+((currentPayload.runtime_state.your_ids||[]).length?' Roster utility '+fmt(primary.marginal_usable_points)+' ·':'')+' VOR '+fmt(primary.vor)+' · '+(primary.availability_next_pick==null?survival:'survival '+survival);rec.appendChild(why);}else if(currentPayload.timing_status==='draft_complete')rec.textContent='Draft complete. Review your roster or save a snapshot.';
+else if(currentPayload.timing_status==='no_later_pick')rec.textContent='Keep marking the remaining selections as Taken.';
+else rec.textContent='No available players.';
+const fallback=document.createElement('div');for(const row of (a.recommendation?.fallbacks||[]))fallback.appendChild(item(row,'fallback · projection gap '+fmt(row.expected_regret)));rec.appendChild(fallback);$('roster').replaceChildren(...(a.roster||[]).map(row=>item(row,'mine')));$('roster-counts').textContent=Object.entries(a.roster_position_counts||{}).map(([position,count])=>position+' '+count).join(' · ')||'No players recorded';$('queue').replaceChildren(...(a.queue||[]).map(row=>item(row,'queued')));renderTiming(a.timing_frontier||[]);renderCliffs(a.positional_cliffs||[]);renderComparative(a.comparative||[]);}
+function renderBoard(){const body=$('board');body.replaceChildren();if(!currentPayload)return;const queued=new Set(currentPayload.runtime_state.queue_ids||[]);const topIds=new Set(currentPayload.decision_table.slice(0,100).map(row=>row.espn_id));const visible=currentPayload.decision_table.filter(row=>topIds.has(row.espn_id)||row.roster_status==='mine'||row.roster_status==='taken'||queued.has(row.espn_id));for(const row of visible){const tr=document.createElement('tr');tr.dataset.playerId=String(row.espn_id);const status=row.roster_status||'available';tr.append(cell(row.board_rank),cell(row.name),cell(row.position),cell(fmt(row.projected_points)),cell(fmt(row.vor)),cell(fmt(row.adp)),cell(row.availability_next_pick==null?timingLabel():fmt(Number(row.availability_next_pick)*100,0)+'%'));const actions=document.createElement('td');for(const [type,label] of [['taken','Taken'],['mine','Mine'],['queue',queued.has(row.espn_id)?'Unqueue':'Queue']]){const button=document.createElement('button');button.type='button';button.dataset.type=type;button.dataset.action=type;button.dataset.id=String(row.espn_id);button.textContent=label;
+  button.disabled=currentPayload.timing_status==='draft_complete' && status==='available' && type!=='queue';
+  actions.appendChild(button);if(type!=='queue')actions.appendChild(document.createTextNode(' '));}tr.appendChild(actions);const state=cell((queued.has(row.espn_id)?'queued · ':'')+status+' · '+(row.recommendation===currentPayload.timing_status?timingLabel():row.recommendation));state.className=status==='mine'?'status-mine':status==='taken'?'status-taken':'';tr.appendChild(state);body.appendChild(tr);}const saved=currentPayload.persistence||{};const saveMessage=saved.message?' · '+saved.message:'';const complete=currentPayload.timing_status==='draft_complete';
+  const next=currentPayload.next_pick==null?timingLabel():'next pick '+esc(currentPayload.next_pick);
+  $('status').textContent=(complete?'Draft complete':'Current pick '+esc(currentPayload.current_pick)+' · '+next)
+    +' · '+currentPayload.decision_table.length+' validated players'+saveMessage;
+  const finished=complete || currentPayload.timing_status==='no_later_pick';
+  document.querySelector('#recommendation-panel .recommendation-label').textContent=finished?'Draft status':'Best available now';
+  document.querySelector('#recommendation-panel h2').textContent=finished?'Your picks are finished':'Recommendation';
+  document.querySelector('.clock-hero .eyebrow').textContent=complete?'Final board':'On the clock';
+  $('current-pick-hero').textContent=complete?'Draft complete':'Pick '+esc(currentPayload.current_pick);
+  $('next-pick-hero').textContent=complete?'All selections finished':
+    currentPayload.next_pick==null?timingLabel():'Next user pick '+esc(currentPayload.next_pick);
+  renderHealth();
+  renderAnalytics();
+}
+function notice(message){
+  $('status').textContent=message;
+  $('status').className='notice';
+}
+async function submit(path, body){
+  if(pending)return;
+  const read=path==='/api/board' && !('current_pick' in body || 'draft_slot' in body);
+  if(!read){
+    if(!currentPayload && body.action?.type!=='reset'){
+      notice('Load the board before making changes.');
+      return;
+    }
+    if(clockDirty && path!=='/api/board' && body.action?.type!=='reset'){
+      notice('Use Sync clock to confirm your settings before continuing.');
+      return;
+    }
+    body.revision=(currentPayload||selectedLeague()).persistence.revision;
+  }
+  pending=true;
+  const controls=[...$('ready').querySelectorAll('button:enabled, input:enabled, select:enabled')];
+  for(const control of controls)control.disabled=true;
+  $('ready').setAttribute('aria-busy','true');
+  try{
+    const result=await post(path, body);
+    if(path==='/api/snapshot'){
+      $('status').textContent='Snapshot written to '+result.path;
+    }else{
+      currentPayload=result;
+      clockDirty=false;
+      setSettings(true);
+      renderBoard();
+    }
+    $('status').className='';
+  }catch(error){
+    if(currentPayload && path==='/api/board' && !read){
+      clockDirty=false;
+      setSettings(true);
+    }
+    notice(error.message);
+  }finally{
+    for(const control of controls)control.disabled=false;
+    $('ready').setAttribute('aria-busy','false');
+    pending=false;
+  }
+}
+function refresh(body=requestClock()){return submit('/api/board',body);}
+function perform(action){return submit('/api/action',{profile_id:$('league').value,action});}
+$('draft-slot').addEventListener('input',()=>{clockDirty=true;});
+$('current-pick').addEventListener('input',()=>{clockDirty=true;});
+$('league').addEventListener('change',()=>{
+  rememberLeague($('league').value);
+  clockDirty=false;
+  currentPayload=null;
+  $('board').replaceChildren();
+  refresh({profile_id:$('league').value});
+});
+$('sync-clock').addEventListener('click',()=>refresh());
+$('recalculate').addEventListener('click',()=>refresh());
+$('undo').addEventListener('click',event=>{if(event.detail<=1)perform({type:'undo'});});
+$('new-draft').addEventListener('click',()=>{
+  if(window.confirm('Start a new draft? The current saved state will be archived.')){
+    perform({type:'reset',confirm:true});
+  }
+});
+$('snapshot').addEventListener('click',()=>submit('/api/snapshot',{profile_id:$('league').value}));
+$('board').addEventListener('click',event=>{
+  const button=event.target.closest('button[data-type]');
+  if(!button || button.disabled || event.detail>1)return;
+  const type=button.dataset.type;
+  perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
+});
 (async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.league_name;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;rememberLeague($('league').value);$('ready').classList.remove('hidden');await refresh({profile_id:$('league').value});}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
 </script></body></html>"""
 
@@ -716,6 +756,9 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
                 request = json.loads(self.rfile.read(length))
                 if not isinstance(request, dict):
                     raise DashboardRequestError('Request body must be a JSON object')
+                read_only = self.path == '/api/board' and not {'current_pick', 'draft_slot'}.intersection(request)
+                if not read_only and not isinstance(request.get('revision'), str):
+                    raise DashboardRequestError('Missing board revision. Reload before retrying.')
                 if self.path == '/api/board':
                     result = service.handle_board(request)
                 elif self.path == '/api/action':
