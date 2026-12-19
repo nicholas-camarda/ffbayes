@@ -37,8 +37,9 @@ the same effective weight inherited from the other file's base weight.
   missing settings or confirm the flagged rule on ESPN, then review any
   profile changes before rerunning the check.
 - **Exit 2** means invalid input, such as an unreadable file, invalid values,
-  malformed JSON, or duplicate JSON object keys. Supply valid local files and
-  run the check again. Repeated scoring stat IDs are flagged as unverified.
+  malformed JSON, duplicate JSON object keys, or a repeated file flag. Supply
+  one valid local file per flag and run the check again. Repeated scoring stat
+  IDs are flagged as unverified.
 
 An active slot or stat outside the table requires manual verification. Also
 check bonus and threshold points, nonstandard scoring modes, unfamiliar scoring

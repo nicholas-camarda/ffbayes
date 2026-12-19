@@ -260,6 +260,86 @@ def test_invalid_rules_are_clean_errors(inputs, raw):
         assert 'duplicate object keys' in output
 
 
+@pytest.mark.parametrize(
+    'item',
+    [
+        {'points': 'synthetic-private-weight'},
+        {'pointsOverrides': None},
+        {'pointsOverrides': {'synthetic-private-position': 'synthetic-private-weight'}},
+    ],
+)
+def test_missing_stat_id_does_not_hide_malformed_points(inputs, item):
+    _, rules, check = inputs
+    rules['seasonId'] = 3456
+    _items(rules).append(item)
+    status, output = check()
+    assert status == 2, output
+    assert output.startswith('Invalid input. ESPN')
+    assert len(output.splitlines()) == 1
+    assert 'synthetic-private-' not in output
+    assert '3456' not in output
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        {'synthetic-private-rule': 1, 'homeTeamBonus': 'synthetic-private-bonus'},
+        {'scoringType': 'synthetic-private-mode', 'playoffHomeTeamBonus': {}},
+        {'allowOutOfPositionScoring': True, 'homeTeamBonus': False},
+        {'homeTeamBonus': 1, 'playoffHomeTeamBonus': 'synthetic-private-bonus'},
+    ],
+)
+def test_unverified_scoring_option_does_not_hide_malformed_bonus(inputs, options):
+    _, rules, check = inputs
+    rules['seasonId'] = 3456
+    rules['settings']['scoringSettings'].update(options)
+    status, output = check()
+    assert status == 2, output
+    assert output.startswith('Invalid input. ESPN')
+    assert len(output.splitlines()) == 1
+    assert 'synthetic-private-' not in output
+    assert '3456' not in output
+
+
+def test_well_formed_unsupported_rules_remain_unverified(inputs):
+    _, rules, check = inputs
+    _items(rules).append({'points': 0, 'pointsOverrides': {'1': 2}})
+    rules['settings']['scoringSettings'].update(
+        {'scoringType': 'synthetic-private-mode', 'homeTeamBonus': 1}
+    )
+    status, output = check()
+    assert status == 1
+    assert 'is missing its stat ID' in output
+    assert 'unsupported scoring options' in output
+    assert 'synthetic-private-mode' not in output
+
+
+@pytest.mark.parametrize('flag', ['--profile', '--rules'])
+@pytest.mark.parametrize('equals', [False, True])
+def test_repeated_file_flags_do_not_run_the_comparison(
+    inputs, tmp_path, capsys, flag, equals
+):
+    _, _, check = inputs
+    assert check()[0] == 0
+    private_path = str(tmp_path / 'synthetic-private-unused-file.json')
+    duplicate = [f'{flag}={private_path}'] if equals else [flag, private_path]
+    status = main(
+        [
+            'check-league',
+            *duplicate,
+            '--profile',
+            'private-profile-path.json',
+            '--rules',
+            'private-rules-path.json',
+        ]
+    )
+    stdout, stderr = capsys.readouterr()
+    assert status == 2, stdout + stderr
+    assert stdout == ''
+    assert 'exactly once' in stderr
+    assert 'private-' not in stderr
+
+
 def test_missing_file_and_invalid_profile_do_not_echo_paths_or_field_values(
     inputs, capsys
 ):

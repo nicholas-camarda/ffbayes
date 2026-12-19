@@ -102,13 +102,13 @@ def _count_at(data: dict[str, Any], key: str, label: str) -> int | None:
     return value
 
 
-def _points(value: Any) -> float:
+def _points(value: Any, label: str = 'scoring points and overrides') -> float:
     try:
         if type(value) in (int, float) and math.isfinite(value):
             return float(value)
     except OverflowError:
         pass
-    raise InvalidInput('ESPN scoring points and overrides must be finite numbers.')
+    raise InvalidInput(f'ESPN {label} must be finite numbers.')
 
 
 @dataclass
@@ -212,11 +212,6 @@ def _scoring_items(
     for index, raw in enumerate(raw_items, start=1):
         if not isinstance(raw, dict):
             raise InvalidInput('ESPN scoringItems entries must be objects.')
-        if 'statId' not in raw:
-            report.unverified(f'ESPN scoring item {index} is missing its stat ID.')
-            continue
-        stat_id = _count_at(raw, 'statId', 'stat ID')
-        key = str(stat_id)
         base = _points(raw['points']) if 'points' in raw else None
         overrides: dict[str, float] = {}
         comparable = True
@@ -231,6 +226,11 @@ def _scoring_items(
             else:
                 overrides[position] = points
 
+        stat_id = _count_at(raw, 'statId', 'stat ID')
+        if stat_id is None:
+            report.unverified(f'ESPN scoring item {index} is missing its stat ID.')
+            continue
+        key = str(stat_id)
         if raw.get('isReverseItem', False) is not False or raw.keys() - {
             'statId',
             'points',
@@ -258,14 +258,16 @@ def _compare_scoring(
     profile: LeagueProfile, settings: dict[str, Any], report: Comparison
 ) -> None:
     scoring = _object_at(settings, 'scoringSettings')
+    home_bonus = _points(scoring.get('homeTeamBonus', 0), 'home-team bonuses')
+    playoff_bonus = _points(
+        scoring.get('playoffHomeTeamBonus', 0), 'playoff home-team bonuses'
+    )
     if (
         scoring.keys() - SCORING_METADATA
         or scoring.get('scoringType', 'H2H_POINTS') != 'H2H_POINTS'
         or scoring.get('allowOutOfPositionScoring', False) is not False
-        or any(
-            _points(scoring.get(key, 0)) != 0
-            for key in ('homeTeamBonus', 'playoffHomeTeamBonus')
-        )
+        or home_bonus != 0
+        or playoff_bonus != 0
     ):
         report.unverified('ESPN scoring settings include unsupported scoring options.')
     if profile.bonuses:
@@ -336,7 +338,9 @@ def _compare(
 
 class _PrivateArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        super().error('Use --profile and --rules with local JSON files. See --help.')
+        super().error(
+            'Use --profile and --rules exactly once each with local JSON files. See --help.'
+        )
 
 
 def main() -> int:
@@ -345,14 +349,24 @@ def main() -> int:
         description='Compare an authorized local ESPN rules copy.',
     )
     parser.add_argument(
-        '--profile', required=True, metavar='JSON', help='Local league profile'
+        '--profile',
+        action='append',
+        required=True,
+        metavar='JSON',
+        help='Local league profile',
     )
     parser.add_argument(
-        '--rules', required=True, metavar='JSON', help='Local ESPN settings copy'
+        '--rules',
+        action='append',
+        required=True,
+        metavar='JSON',
+        help='Local ESPN settings copy',
     )
     args = parser.parse_args()
+    if len(args.profile) != 1 or len(args.rules) != 1:
+        parser.error('Repeated file argument.')
     try:
-        raw_profile = _read_object(args.profile, 'Profile')
+        raw_profile = _read_object(args.profile[0], 'Profile')
         try:
             profile = LeagueProfile.from_mapping(raw_profile)
         except (ValueError, TypeError, OverflowError):
@@ -361,7 +375,7 @@ def main() -> int:
             ) from None
         supplied_slots = {slot.upper().strip() for slot in raw_profile['roster_slots']}
         report = _compare(
-            profile, _read_object(args.rules, 'ESPN rules'), supplied_slots
+            profile, _read_object(args.rules[0], 'ESPN rules'), supplied_slots
         )
     except InvalidInput as exc:
         print(f'Invalid input. {exc}', file=sys.stderr)
