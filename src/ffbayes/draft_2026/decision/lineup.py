@@ -41,6 +41,12 @@ def optimize_lineup(
     result; all score columns are treated as non-negative.
     """
     rules = profile if isinstance(profile, RosterRules) else rules_for_profile(profile)
+    return _optimize_rows(_lineup_rows(players, player_id_column, points_column), rules)
+
+
+def _lineup_rows(
+    players: pd.DataFrame, player_id_column: str, points_column: str
+) -> list[tuple[int, str, float]]:
     required = {player_id_column, 'position', points_column}
     missing = sorted(required.difference(players.columns))
     if missing:
@@ -72,6 +78,13 @@ def optimize_lineup(
         seen.add(player_id)
         rows.append((player_id, position, max(points, 0.0)))
 
+    return rows
+
+
+def _optimize_rows(
+    rows: list[tuple[int, str, float]], rules: RosterRules
+) -> LineupAssignment:
+    """Run the same exact matcher on already validated lineup rows."""
     expanded = rules.expanded_slots()
     # Players of a position have identical eligibility. For any selected count,
     # an optimum uses the highest-valued players of that position. Tracking

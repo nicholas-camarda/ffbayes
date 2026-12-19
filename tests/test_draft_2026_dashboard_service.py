@@ -1115,3 +1115,25 @@ def test_incomplete_export_does_not_publish_board(service, monkeypatch):
     snapshots = service.run_root / 'snapshots'
     assert not list(snapshots.glob('*.json'))
     assert not list(snapshots.glob('*.tmp'))
+
+
+def test_concurrent_writes_with_same_revision_commit_only_one_pick(service):
+    initial = service.handle_board({'profile_id': 'bill', 'draft_slot': 2})
+    revision = initial['persistence']['revision']
+    ids = [row['espn_id'] for row in initial['decision_table'][:2]]
+
+    def record(player_id):
+        try:
+            return service.handle_action({
+                'profile_id': 'bill', 'revision': revision, 'action': _record(player_id),
+            })
+        except dashboard_app.DashboardConflictError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(record, ids))
+    winner, = [result for result in results if result is not None]
+    restored = service.handle_board({'profile_id': 'bill', 'reopen': True})
+    assert restored['current_pick'] == 2
+    assert restored['runtime_state'] == winner['runtime_state']
+    assert restored['decision_table'] == winner['decision_table']
