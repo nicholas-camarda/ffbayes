@@ -268,6 +268,13 @@ def timing_status(profile: LeagueProfile, current_pick: int, next_pick: int | No
     if profile.draft_slot is None:
         return 'slot_required'
     if next_pick is not None:
+        if (
+            current_pick > 1
+            and next_pick == current_pick + 1
+            and next_snake_pick(current_pick - 1, profile) == current_pick
+            and next_snake_pick(current_pick, profile) == next_pick
+        ):
+            return 'back_to_back'
         return 'active'
     if current_pick == 1 or next_snake_pick(current_pick - 1, profile) == current_pick:
         return 'last_turn'
@@ -366,23 +373,14 @@ def build_draft_board(
         active_pick = 1
     else:
         active_pick = current_pick
-    if active_pick is None:
-        next_pick = None
+    if not 1 <= active_pick <= profile.total_draft_picks() + 1:
+        raise SemanticInputError('Current pick is outside the configured draft')
+    next_pick = None if profile.draft_slot is None else next_snake_pick(active_pick, profile)
+    timing = timing_status(profile, active_pick, next_pick)
+    if next_pick is None or timing == 'back_to_back':
         frame['availability_next_pick'] = np.nan
     else:
-        if not 1 <= active_pick <= profile.total_draft_picks() + 1:
-            raise SemanticInputError('Current pick is outside the configured draft')
-        if profile.draft_slot is None:
-            next_pick = None
-            frame['availability_next_pick'] = np.nan
-        else:
-            next_pick = next_snake_pick(active_pick, profile)
-            if next_pick is None:
-                frame['availability_next_pick'] = np.nan
-            else:
-                frame['availability_next_pick'] = _availability_probability(
-                    frame['adp'], next_pick
-                )
+        frame['availability_next_pick'] = _availability_probability(frame['adp'], next_pick)
 
     vor_scale = max(float(frame['vor'].std(ddof=0)), 1.0)
     scarcity_scale = max(float(frame['scarcity'].std(ddof=0)), 1.0)
@@ -478,7 +476,7 @@ def build_draft_board(
     frame['board_rank'] = np.arange(1, len(frame) + 1)
     frame['recommendation'] = np.where(
         frame['availability_next_pick'].isna(),
-        timing_status(profile, active_pick, next_pick),
+        timing,
         np.where(frame['availability_next_pick'] < 0.35, 'draft_now', 'can_wait'),
     )
     frame.loc[frame['roster_status'].eq('taken'), 'recommendation'] = 'taken'

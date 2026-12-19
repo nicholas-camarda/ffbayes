@@ -254,13 +254,11 @@ def _build_analytics(
             'is_draftable': bool(row.get('is_draftable', True)),
             'marginal_usable_points': row.get('marginal_usable_points'),
             'roster_value_version': row.get('roster_value_version'),
-            'lane': (
-                'pick_now'
-                if row.get('recommendation') == 'draft_now'
-                else 'wait'
-                if row.get('recommendation') == 'can_wait'
-                else 'unavailable'
-            ),
+            'lane': {
+                'draft_now': 'pick_now',
+                'can_wait': 'wait',
+                'back_to_back': 'back_to_back',
+            }.get(row['recommendation'], 'unavailable'),
             'rationale': (
                 ('Highest legal marginal roster utility; market rank breaks ties.'
                  if runtime_state.get('your_ids') else 'Highest available contextual board value.')
@@ -630,13 +628,17 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
     """Render a self-contained, read-only board for the validated payload."""
     validate_output_provenance(payload)
     title = html.escape(str(payload['league_profile']['league_name']))
+    timing = timing_status(
+        LeagueProfile.from_mapping(payload['league_profile']), payload['current_pick'], payload['next_pick']
+    )
     timing_label = {
+        'back_to_back': 'Back-to-back picks',
         'slot_required': 'Draft slot required',
         'last_turn': 'Your last turn',
         'no_later_pick': 'No later pick',
         'draft_complete': 'Draft complete',
         'active': 'Unavailable',
-    }[timing_status(LeagueProfile.from_mapping(payload['league_profile']), payload['current_pick'], payload['next_pick'])]
+    }[timing]
     rows = []
     for player in payload['decision_table'][:100]:
         availability = player.get('availability_next_pick')
@@ -645,6 +647,11 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
             if availability is None
             else f'{float(availability):.0%}'
         )
+        action = player['recommendation']
+        if timing == 'back_to_back':
+            availability_text = '—'
+            if action == timing:
+                action = timing_label
         rows.append(
             '<tr>'
             f'<td>{int(player["board_rank"])}</td>'
@@ -654,7 +661,7 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
             f'<td>{float(player["vor"]):.1f}</td>'
             f'<td>{float(player["adp"]):.1f}</td>'
             f'<td>{availability_text}</td>'
-            f'<td>{html.escape(str(player["recommendation"]))}</td>'
+            f'<td>{html.escape(str(action))}</td>'
             '</tr>'
         )
     primary = (payload['analytics'].get('recommendation') or {}).get('primary')
@@ -667,6 +674,8 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
             f"{html.escape(str(primary.get('rationale', '')))}"
         )
     )
+    if primary is not None and timing == 'back_to_back':
+        primary_text += f' · {timing_label}'
     cliff_rows = ''.join(
         '<li>'
         f"{html.escape(str(cliff['position']))}: "

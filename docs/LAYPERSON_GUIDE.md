@@ -26,8 +26,8 @@ recommendation.
 - **Scarcity**: how quickly projected value drops around the roster demand.
 - **ADP**: where the current market is drafting the player.
 - **Availability**: the modeled chance the player survives to your next pick.
-- **Recommendation**: `draft_now`, `can_wait`, `slot_required`, `taken`, or
-  `mine`.
+- **Recommendation**: timing advice for an eligible choice or the player’s
+  roster status.
 
 ## If you do not follow football closely
 
@@ -35,9 +35,14 @@ Use the dashboard in this order:
 
 1. Start with **Recommendation**. It is the board's default answer for this
    league and this pick.
-2. Use **Timing frontier** to decide whether to act now. `Draft now` means the
-   player is unlikely to survive to your next pick; `Can wait` means the model
-   expects the player to be there later.
+2. Use **Timing frontier** to judge the risk of waiting. **Draft now** means
+   estimated availability is below 35%. **Can wait** starts at 35%, well
+   below even odds. This rule of thumb uses average draft position and
+   ignores how long the player has already stayed available.
+   **Back-to-back picks** means you own both picks, as at 10 and 11 in
+   slot 10 of a ten-team snake draft. If you choose someone else at 10,
+   no opponent can take this player before 11. Check roster fit again
+   after the first pick.
 3. Use **Positional cliffs** to choose between positions. A long bar means the
    next player at that position represents a larger drop in value.
 4. Treat **Market vs model** as a question, not a command. The model is this

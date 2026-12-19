@@ -112,8 +112,10 @@ sigma = max(6, 0.18 × ADP)
 availability = 1 - Phi((next_pick - ADP) / sigma)
 ```
 
-The recommendation is `draft_now` below availability `0.35` and `can_wait`
-otherwise. If the user has not entered a slot, availability is null and the
+If the snake order assigns both the current pick and the following pick to
+the manager, eligible available players get `back_to_back` with null
+availability. Otherwise the ADP heuristic gives `draft_now` below `0.35`
+and `can_wait` at or above it. The curve ignores survival to the current pick. If the user has not entered a slot, availability is null and the
 recommendation is `slot_required`. There is no 50% missing-data fallback.
 
 ## 7. Runtime state and output

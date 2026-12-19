@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { withDashboard } from './browser_fixture.mjs';
 
 await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) => {
@@ -197,3 +198,38 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   }
   console.log('2026 read-only dashboard preview passed');
 }, { FFBAYES_FIXTURE_PREVIEW: '1' });
+
+await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) => {
+  for (const [width, slot, pick, league] of [[1440, 10, 10, 'bill'], [390, 1, 20, 'family']]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
+    await page.locator('#settings-toggle').click();
+    if (league === 'family') {
+      await page.locator('#league').selectOption(league);
+      await page.waitForLoadState('networkidle');
+    }
+    await page.locator('#draft-slot').fill(String(slot));
+    await page.locator('#current-pick').fill(String(pick - 1));
+    await page.locator('#recalculate').click();
+    await page.locator('#status').filter({hasText: 'next pick ' + pick}).waitFor();
+    const wait = page.locator('#wait-value');
+    assert.match(await wait.innerText(), /%/);
+    await page.locator('#board button[data-action="taken"]').first().click();
+    await wait.filter({hasText: 'Back-to-back picks'}).waitFor();
+    await page.locator('#analysis > summary').click();
+    await page.locator('#alternatives > summary').click();
+    for (const selector of ['#wait-panel', '#frontier', '#board']) {
+      const content = await page.locator(selector).innerText();
+      assert.match(content, /Back-to-back picks/);
+      assert.doesNotMatch(content, /%|Unavailable|No later estimate|Draft now|Can wait|back_to_back/i);
+    }
+    assert.doesNotMatch(await page.locator('#board tr[data-owned="taken"]').first().innerText(), /Back-to-back/);
+    assert.equal(await page.locator('#frontier .survival').count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    await page.locator('#board tr[data-owned="available"] button[data-action="mine"]:enabled').first().click();
+    await page.locator('#status').filter({hasText: 'Current pick ' + (pick + 1)}).waitFor();
+    assert.match(await wait.innerText(), /%/);
+    assert.doesNotMatch(await page.locator('#board').innerText(), /Back-to-back/);
+    await page.close();
+  }
+});
