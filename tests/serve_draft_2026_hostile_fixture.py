@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 from test_draft_2026_dashboard_service import _players, _profile
+from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
 from ffbayes.draft_2026.dashboard_app import DashboardService, create_http_server
 from ffbayes.draft_2026.pipeline import FreshInputs, _sha256_json
@@ -15,11 +16,11 @@ players.loc[players.index[0], 'name'] = (
 )
 inputs = FreshInputs(
     payload={'players': []},
-    source_manifest={'season': 2026, 'sha256': 'espn-hostile-fixture', 'fetched_at': '2026-08-23T00:00:00Z'},
+    source_manifest=fixture_manifest(rows=len(players)),
     roster=pd.DataFrame(),
-    roster_manifest={'season': 2026, 'sha256': 'roster-hostile-fixture', 'fetched_at': '2026-08-23T00:00:00Z'},
+    roster_manifest=fixture_manifest(roster=True, rows=len(players)),
     players=players,
-    coverage={'status': 'passed', 'rows': len(players)},
+    coverage=fixture_coverage(players),
 )
 
 

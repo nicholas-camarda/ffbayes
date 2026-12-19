@@ -1,0 +1,224 @@
+"""Exercise the dashboard CLI with source files and a blocked network."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+from pathlib import Path
+
+import pytest
+from test_draft_2026_dashboard_service import _players, _profile, _record
+from test_draft_2026_pipeline import fixture_manifest
+
+from ffbayes import cli
+from ffbayes.draft_2026 import dashboard_app, pipeline
+from ffbayes.draft_2026.sources import ESPN_POSITION_IDS, CoverageRequirements
+
+
+def _synthetic_sources():
+    players = _players(dict(CoverageRequirements.production().minimum_players))
+    positions = {value: key for key, value in ESPN_POSITION_IDS.items()}
+    payload = {
+        'players': [
+            {
+                'active': True, 'defaultPositionId': positions[row.position], 'proTeamId': 17,
+                'id': row.espn_id, 'fullName': row.name,
+                'ownership': {
+                    'averageDraftPosition': row.adp,
+                    'date': int(row.adp_updated_at.timestamp() * 1000),
+                },
+                'stats': [{
+                    'seasonId': 2026, 'statSourceId': 1, 'statSplitTypeId': 0,
+                    'scoringPeriodId': 0, 'appliedTotal': 1, 'stats': row.projection_stats,
+                }],
+            }
+            for row in players.itertuples()
+        ],
+    }
+    roster = players[['espn_id', 'name', 'position']].rename(columns={'name': 'full_name'})
+    roster = roster.assign(season=2026, team='NE', status='ACT')
+    manifest = _espn_manifest(payload)
+    return payload, manifest, roster
+
+
+def _espn_manifest(payload):
+    return {
+        **fixture_manifest(rows=len(payload['players'])),
+        'sha256': hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+    }
+
+
+def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
+    def deny_network(*args, **kwargs):
+        pytest.fail('Unexpected network access')
+
+    monkeypatch.setattr(socket.socket, 'connect', deny_network)
+    monkeypatch.setattr(socket.socket, 'connect_ex', deny_network)
+    monkeypatch.setattr(socket, 'getaddrinfo', deny_network)
+    raw, manifest, roster = _synthetic_sources()
+    monkeypatch.setattr(pipeline, 'fetch_espn_player_payload', lambda year: (raw, manifest))
+    monkeypatch.setattr(pipeline, '_load_fresh_roster', lambda year: roster)
+    monkeypatch.setattr(
+        pipeline, '_roster_manifest',
+        lambda frame, year: {
+            **fixture_manifest(roster=True, rows=len(frame)),
+            'sha256': hashlib.sha256(pipeline._roster_csv(frame).encode()).hexdigest(),
+        },
+    )
+    monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'fixture-revision')
+    profile = tmp_path / 'league.local.json'
+    profile.write_text(json.dumps(_profile('league', 2).to_dict()))
+    package = tmp_path / 'permitted-inputs.json'
+    services = []
+    monkeypatch.setattr(
+        dashboard_app, 'serve_dashboard', lambda service, **kwargs: services.append(service) or 0
+    )
+
+    def launch(*args):
+        assert cli.main(['dashboard', '--year', '2026', '--profile', str(profile), '--no-browser', *args]) == 0
+        return services[-1]
+
+    request = {'profile_id': 'league'}
+    existing_files = set(tmp_path.rglob('*'))
+    preview = launch()
+    initial = preview.handle_board(request)
+    assert initial['decision_table']
+    for attempt in (
+        lambda: preview.handle_board({**request, 'draft_slot': 1}),
+        lambda: preview.handle_action({**request, 'action': _record(1000)}),
+        lambda: preview.handle_action({**request, 'action': {'type': 'queue', 'player_id': 1000}}),
+        lambda: preview.handle_action({**request, 'action': {'type': 'undo'}}),
+        lambda: preview.handle_action({**request, 'action': {'type': 'sync', 'current_pick': 10}}),
+        lambda: preview.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}}),
+        lambda: preview.write_snapshot(request),
+    ):
+        with pytest.raises(dashboard_app.DashboardPersistenceError, match='--save-input-snapshot'):
+            attempt()
+    assert set(tmp_path.rglob('*')) == existing_files
+    assert preview.handle_board(request)['runtime_state'] == initial['runtime_state']
+
+    live = launch('--save-input-snapshot', str(package))
+    assert package.stat().st_mode & 0o777 == 0o600
+    live.handle_board({**request, 'draft_slot': 1})
+    live.handle_action({**request, 'action': _record(1000)})
+    committed = live.handle_action({**request, 'action': _record(1048, 'mine')})
+    checkpoint = live._checkpoint_path(live.profiles['league'])
+    saved = checkpoint.read_bytes()
+    package_bytes = package.read_bytes()
+    assert b'permitted-inputs' not in saved
+    assert b'espn_payload' not in saved
+    assert b'league.local.json' not in package_bytes
+
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', deny_network)
+    assert 'saved draft exists' in launch().status_payload()['error']
+    missing = launch('--input-snapshot', str(tmp_path / 'missing.json'))
+    assert missing.status_payload()['status'] == 'blocked'
+    assert missing.status_payload()['source'] == 'local input snapshot'
+
+    def offline():
+        return launch('--input-snapshot', str(package))
+
+    def check_replay(service):
+        replay = service.handle_board(request)
+        assert replay['persistence']['status'] == 'recovered'
+        assert replay['input_mode'] == 'offline'
+        assert replay['decision_table'] == committed['decision_table']
+        assert replay['analytics']['recommendation'] == committed['analytics']['recommendation']
+        assert replay['runtime_state'] == committed['runtime_state']
+        assert replay['provenance']['inputs_sha256'] == committed['provenance']['inputs_sha256']
+
+    check_replay(offline())
+    with monkeypatch.context() as other_revision:
+        other_revision.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'different')
+        with pytest.raises(dashboard_app.DashboardBlockedError, match='original code revision'):
+            offline().handle_board(request)
+
+    for fault, error in {
+        'espn_payload': 'ESPN source content digest',
+        'roster_csv': 'Roster source content digest',
+        'source_identity': 'Source manifest identity',
+        'missing_manifest': 'Two source manifests',
+        'roster_count': 'Roster source row count',
+        'coverage': 'coverage disagrees',
+        'stale_at_capture': 'ADP market data is stale',
+        'changed_valid_manifest': 'original source snapshot',
+    }.items():
+        value = json.loads(package_bytes)
+        if fault == 'espn_payload':
+            value['espn_payload']['players'][0]['ownership']['averageDraftPosition'] = 900
+        elif fault == 'roster_csv':
+            value['roster_csv'] += '\n'
+        elif fault == 'source_identity':
+            value['source_manifests'][0]['url'] = 'https://example.invalid/altered'
+        elif fault == 'missing_manifest':
+            value['source_manifests'].pop()
+        elif fault == 'roster_count':
+            value['source_manifests'][1]['rows'] += 1
+        elif fault == 'coverage':
+            value['coverage_report']['projection_counts']['QB'] -= 1
+        elif fault == 'stale_at_capture':
+            value['source_manifests'][1]['fetched_at'] = '2026-09-23T00:00:00Z'
+        else:
+            value['source_manifests'][1]['fetched_at'] = '2026-08-23T00:01:00Z'
+        package.write_text(json.dumps(value))
+        with pytest.raises(dashboard_app.DashboardBlockedError, match=error):
+            offline().handle_board(request)
+        assert checkpoint.read_bytes() == saved
+
+    package.write_bytes(package_bytes)
+    altered = json.loads(saved)
+    altered['recommendation_sha256'] = '0' * 64
+    checkpoint.write_text(json.dumps(altered))
+    with pytest.raises(dashboard_app.DashboardBlockedError, match='saved recommendation'):
+        offline().handle_board(request)
+    checkpoint.write_bytes(saved)
+
+    resumed = offline()
+    replace_file = dashboard_app.os.replace
+
+    def interrupt(src, dst):
+        if Path(dst) == checkpoint:
+            raise OSError('simulated interruption before atomic replacement')
+        return replace_file(src, dst)
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(dashboard_app.os, 'replace', interrupt)
+        with pytest.raises(dashboard_app.DashboardPersistenceError, match='interruption'):
+            resumed.handle_action({**request, 'action': _record(1049)})
+    assert resumed.handle_board(request)['runtime_state'] == committed['runtime_state']
+    assert checkpoint.read_bytes() == saved
+    assert not list(checkpoint.parent.glob('*.tmp'))
+    recovered = offline()
+    check_replay(recovered)
+    retry = recovered.handle_action({**request, 'action': _record(1049)})
+    assert retry['runtime_state']['taken_ids'] == [1000, 1049]
+    assert offline().handle_board(request)['decision_table'] == retry['decision_table']
+
+    snapshot = recovered.write_snapshot(request)
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+    assert str(tmp_path) not in snapshot.read_text()
+    assert 'espn_payload' not in snapshot.read_text()
+
+    latest = checkpoint.read_bytes()
+    new_package = tmp_path / 'new-inputs.json'
+    raw['players'][0]['ownership']['averageDraftPosition'] = 900
+    monkeypatch.setattr(pipeline, 'fetch_espn_player_payload', lambda year: (raw, _espn_manifest(raw)))
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', pipeline.load_fresh_inputs)
+    new_draft = launch('--fresh', '--save-input-snapshot', str(new_package))
+    with pytest.raises(dashboard_app.DashboardBlockedError, match='original source snapshot'):
+        new_draft.handle_board(request)
+    assert checkpoint.read_bytes() == latest
+    reset_request = {**request, 'action': {'type': 'reset', 'confirm': True}}
+    with pytest.raises(dashboard_app.DashboardRequestError, match='Reload'):
+        new_draft.handle_action({**reset_request, 'revision': retry['persistence']['revision']})
+    assert checkpoint.read_bytes() == latest
+    revision = new_draft.leagues_payload()['leagues'][0]['persistence']['revision']
+    reset = new_draft.handle_action({**reset_request, 'revision': revision})
+    assert reset['runtime_state']['actions'] == []
+    assert [path.read_bytes() for path in (checkpoint.parent / 'archive').glob('*.json')] == [latest]
+    second_bytes = new_package.read_bytes()
+    assert 'already exists' in launch('--fresh', '--save-input-snapshot', str(new_package)).status_payload()['error']
+    assert new_package.read_bytes() == second_bytes
+    assert package.read_bytes() == package_bytes

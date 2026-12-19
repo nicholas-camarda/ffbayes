@@ -19,7 +19,7 @@ python -m pip install -e .
 
 With pip in an activated virtual environment, run `python -m pip install -e .`.
 
-Start the dashboard from the same environment.
+Preview the dashboard from the same environment.
 
 ```bash
 ffbayes dashboard --year 2026
@@ -39,7 +39,8 @@ bench, IR, and waiver settings. Local profile files are ignored by Git.
 
 ```bash
 cp config/leagues/example_2026.json config/leagues/my-league.local.json
-ffbayes dashboard --year 2026
+mkdir -p runtime/draft_inputs
+ffbayes dashboard --year 2026 --save-input-snapshot runtime/draft_inputs/my-draft.json
 ```
 
 When local profiles are present, the command loads them automatically. You can
@@ -47,8 +48,11 @@ also pass one or more profiles explicitly:
 
 ```bash
 ffbayes dashboard --year 2026 \
-  --profile config/leagues/my-league.local.json
+  --profile config/leagues/my-league.local.json \
+  --save-input-snapshot runtime/draft_inputs/my-draft.json
 ```
+
+Use `--input-snapshot` with the original file to [resume offline](docs/DASHBOARD_OPERATOR_GUIDE.md#resume-offline-or-start-with-updated-inputs).
 
 Set your slot under **League & clock**. Search by player, team or position.
 For a single available match, Enter records **Taken** and Shift + Enter records

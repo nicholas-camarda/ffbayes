@@ -5,13 +5,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import io
 import json
 import math
+import os
+import re
 import subprocess
+import tempfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TypeGuard
 
 import nflreadpy as nfl
 import pandas as pd
@@ -22,6 +27,7 @@ from ffbayes.draft_2026.draft_state import DraftAction, DraftState
 from ffbayes.draft_2026.engine import build_draft_board, timing_status
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
 from ffbayes.draft_2026.sources import (
+    ESPN_PLAYER_URL,
     CoverageRequirements,
     SemanticInputError,
     espn_team_abbreviations,
@@ -60,7 +66,9 @@ class FreshInputs:
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return json.dumps(
+        value, sort_keys=True, separators=(',', ':'), allow_nan=False, default=_json_value
+    )
 
 
 def _sha256_json(value: Any) -> str:
@@ -88,6 +96,66 @@ def _records(frame: pd.DataFrame) -> list[dict[str, Any]]:
         return value
 
     return clean(frame.to_dict(orient='records'))
+
+
+def player_input_digest(players: pd.DataFrame) -> str:
+    """Fingerprint the ordered player data passed to the scoring engine."""
+    # Missing market rank fields and infinite values have distinct encodings.
+    canonical = json.dumps(
+        players.to_dict(orient='split'), sort_keys=True,
+        separators=(',', ':'), default=_json_value,
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _input_evidence(
+    manifests: Sequence[Mapping[str, Any]], coverage: Mapping[str, Any], players_sha256: str
+) -> str:
+    return _sha256_json({
+        'source_manifests': list(manifests),
+        'coverage_report': dict(coverage),
+        'players_sha256': players_sha256,
+    })
+
+
+def _valid_digest(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _source_timestamp(value: object) -> pd.Timestamp:
+    if isinstance(value, str):
+        try:
+            stamp = pd.Timestamp(value)
+            if not pd.isna(stamp) and stamp.tzinfo is not None:
+                return stamp
+        except ValueError:
+            pass
+    raise OutputProvenanceError('Source evidence requires a timezone-aware timestamp')
+
+
+def _validate_manifests(
+    manifests: object, season: int, generated_at: pd.Timestamp
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    if not isinstance(manifests, list) or len(manifests) != 2:
+        raise OutputProvenanceError('Two source manifests are required for the season')
+    for manifest, source, url, count_key in zip(
+        manifests,
+        ('espn_fantasy_players', 'nflverse_rosters_via_nflreadpy'),
+        (ESPN_PLAYER_URL.format(season=season), _roster_url(season)),
+        ('reported_players', 'rows'),
+    ):
+        if not isinstance(manifest, Mapping) or manifest.get('source') != source or manifest.get('url') != url:
+            raise OutputProvenanceError('Source manifest identity is inconsistent')
+        if manifest.get('season') != season:
+            raise OutputProvenanceError('Source manifest season does not match output season')
+        if not _valid_digest(manifest.get('sha256')):
+            raise OutputProvenanceError('Source manifest digest is invalid')
+        count = manifest.get(count_key)
+        if type(count) is not int or count < 1:
+            raise OutputProvenanceError('Source manifest row count is invalid')
+        if _source_timestamp(manifest.get('fetched_at')) > generated_at:
+            raise OutputProvenanceError('Source timestamp is later than output timestamp')
+    return manifests[0], manifests[1]
 
 
 def _required_number(value: Any, field: str) -> float:
@@ -300,6 +368,7 @@ def build_dashboard_payload(
     source_manifest: Mapping[str, Any],
     roster_manifest: Mapping[str, Any],
     coverage_report: Mapping[str, Any],
+    players_sha256: str,
     code_revision: str,
 ) -> dict[str, Any]:
     """Build a payload bound to exact source, profile, code, and board inputs."""
@@ -383,6 +452,8 @@ def build_dashboard_payload(
             'state_sha256': _sha256_json(runtime_state),
             'board_sha256': _sha256_json(decision_table),
             'source_manifests': source_manifests,
+            'players_sha256': players_sha256,
+            'inputs_sha256': _input_evidence(source_manifests, coverage_report, players_sha256),
             'analytics_sha256': _sha256_json(analytics),
         },
         'analytics': analytics,
@@ -396,30 +467,27 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
     if payload.get('schema_version') != SCHEMA_VERSION:
         raise OutputProvenanceError('Unsupported dashboard schema version')
     season = payload.get('season')
+    if type(season) is not int:
+        raise OutputProvenanceError('Output season is invalid')
     profile = payload.get('league_profile') or {}
     if profile.get('season') != season:
         raise OutputProvenanceError(
             'League profile season does not match output season'
         )
-    if (payload.get('coverage_report') or {}).get('status') != 'passed':
+    coverage = payload.get('coverage_report')
+    if not isinstance(coverage, Mapping) or coverage.get('status') != 'passed':
         raise OutputProvenanceError('Coverage validation did not pass')
     provenance = payload.get('provenance') or {}
     if not provenance.get('code_revision'):
         raise OutputProvenanceError('Code revision is missing')
-    generated_at = pd.Timestamp(payload['generated_at'])
-    for manifest in provenance.get('source_manifests') or []:
-        if manifest.get('season') != season:
-            raise OutputProvenanceError(
-                'Source manifest season does not match output season'
-            )
-        digest = manifest.get('sha256')
-        if not isinstance(digest, str) or not digest:
-            raise OutputProvenanceError('Source manifest digest is missing')
-        fetched_at = pd.Timestamp(manifest.get('fetched_at'))
-        if fetched_at > generated_at:
-            raise OutputProvenanceError(
-                'Source timestamp is later than output timestamp'
-            )
+    manifests = _validate_manifests(
+        provenance.get('source_manifests'), season, _source_timestamp(payload.get('generated_at'))
+    )
+    players_sha256 = provenance.get('players_sha256')
+    if not _valid_digest(players_sha256) or provenance.get('inputs_sha256') != _input_evidence(
+        manifests, coverage, players_sha256
+    ):
+        raise OutputProvenanceError('Source evidence digest is inconsistent')
     if provenance.get('profile_sha256') != _sha256_json(profile):
         raise OutputProvenanceError('League profile digest is inconsistent')
     table = payload.get('decision_table')
@@ -432,6 +500,8 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
         raise OutputProvenanceError('Analytics payload is missing')
     if provenance.get('analytics_sha256') != _sha256_json(analytics):
         raise OutputProvenanceError('Analytics digest is inconsistent')
+    if (analytics.get('freshness') or {}).get('source_manifests') != list(manifests):
+        raise OutputProvenanceError('Analytics source manifests disagree with provenance')
     runtime_state = payload.get('runtime_state')
     if not isinstance(runtime_state, Mapping):
         raise OutputProvenanceError('Runtime state is missing')
@@ -487,6 +557,8 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
         raise OutputProvenanceError('Draft timing disagrees with the recorded state')
     if sorted(state.taken_ids) != sorted(taken_ids) or sorted(state.your_ids) != sorted(your_ids):
         raise OutputProvenanceError('Runtime state actions disagree with derived IDs')
+    names: dict[str, set[str]] = defaultdict(set)
+    projection_counts: Counter[str] = Counter()
     for row in table:
         if not isinstance(row, Mapping):
             raise OutputProvenanceError('Decision table row is invalid')
@@ -501,8 +573,28 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
         )
         if status != expected_status:
             raise OutputProvenanceError('Decision table status disagrees with runtime state')
+        position, name = row.get('position'), row.get('name')
+        if not isinstance(position, str) or not isinstance(name, str):
+            raise OutputProvenanceError('Decision table position or player name is invalid')
+        names[position].add(name)
+        _required_number(row.get('projected_points'), 'projected_points')
+        projection_counts[position] += 1
     if any(row.get('espn_id') is None for row in table if isinstance(row, Mapping)):
         raise OutputProvenanceError('Decision table contains a missing espn_id')
+    expected_coverage = {
+        'season': season,
+        'rows': len(table),
+        'position_counts': {position: len(players) for position, players in names.items()},
+        'projection_counts': dict(projection_counts),
+        'market_top_n': min(CoverageRequirements.production().market_top_n, len(table)),
+        'market_coverage': 1.0,
+    }
+    actual_coverage = {key: coverage.get(key) for key in expected_coverage}
+    if (
+        _sha256_json(actual_coverage) != _sha256_json(expected_coverage)
+        or manifests[0]['reported_players'] < len(table)
+    ):
+        raise OutputProvenanceError('Coverage counts disagree with the decision table')
 
 
 def render_dashboard_html(payload: Mapping[str, Any]) -> str:
@@ -573,7 +665,14 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
 <script id="draft-2026-payload" type="application/json">{embedded}</script></body></html>"""
 
 
-def _git_revision(project_root: Path) -> str:
+def _git_revision(project_root: Path, *, require_clean: bool = False) -> str:
+    if require_clean:
+        status = subprocess.run(
+            ['git', '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', 'src'],
+            cwd=project_root, check=True, capture_output=True, text=True,
+        )
+        if status.stdout:
+            raise OutputProvenanceError('Commit or restore scoring source changes before starting the dashboard')
     result = subprocess.run(
         ['git', 'rev-parse', 'HEAD'],
         cwd=project_root,
@@ -584,21 +683,28 @@ def _git_revision(project_root: Path) -> str:
     return result.stdout.strip()
 
 
-def _roster_manifest(roster: pd.DataFrame, season: int) -> dict[str, Any]:
-    canonical = roster.sort_values(
+def _roster_csv(roster: pd.DataFrame) -> str:
+    return roster.sort_values(
         [column for column in ['full_name', 'team', 'position'] if column in roster]
     ).to_csv(index=False)
+
+
+def _roster_url(season: int) -> str:
+    return (
+        'https://github.com/nflverse/nflverse-data/releases/download/'
+        f'rosters/roster_{season}.parquet'
+    )
+
+
+def _roster_manifest(roster: pd.DataFrame, season: int) -> dict[str, Any]:
     return {
         'source': 'nflverse_rosters_via_nflreadpy',
-        'url': (
-            'https://github.com/nflverse/nflverse-data/releases/download/'
-            f'rosters/roster_{season}.parquet'
-        ),
+        'url': _roster_url(season),
         'season': season,
         'fetched_at': datetime.now(timezone.utc).isoformat(),
         'cache_mode': 'off',
         'rows': int(len(roster)),
-        'sha256': hashlib.sha256(canonical.encode('utf-8')).hexdigest(),
+        'sha256': hashlib.sha256(_roster_csv(roster).encode('utf-8')).hexdigest(),
     }
 
 
@@ -619,7 +725,8 @@ def load_fresh_inputs(season: int) -> FreshInputs:
     roster_manifest = _roster_manifest(roster, season)
     players = reconcile_current_players(espn, roster, season)
     coverage = validate_source_coverage(
-        players, season, CoverageRequirements.production()
+        players, season, CoverageRequirements.production(),
+        as_of=_source_timestamp(roster_manifest['fetched_at']),
     )
     return FreshInputs(
         payload=payload,
@@ -629,6 +736,68 @@ def load_fresh_inputs(season: int) -> FreshInputs:
         players=players,
         coverage=coverage,
     )
+
+
+def _read_input_snapshot(value: Any, season: int) -> FreshInputs:
+    if not isinstance(value, Mapping) or value.get('schema_version') != 'draft_2026_inputs_v1':
+        raise OutputProvenanceError('Unsupported input snapshot schema')
+    source, roster_manifest = _validate_manifests(
+        value.get('source_manifests'), season, pd.Timestamp.now(tz='UTC')
+    )
+    payload = value.get('espn_payload')
+    roster_csv = value.get('roster_csv')
+    if not isinstance(payload, dict) or not isinstance(roster_csv, str):
+        raise OutputProvenanceError('Input snapshot source content is missing')
+    if hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest() != source['sha256']:
+        raise OutputProvenanceError('ESPN source content digest is inconsistent')
+    if hashlib.sha256(roster_csv.encode()).hexdigest() != roster_manifest['sha256']:
+        raise OutputProvenanceError('Roster source content digest is inconsistent')
+    if not isinstance(payload.get('players'), list) or len(payload['players']) != source['reported_players']:
+        raise OutputProvenanceError('ESPN source row count is inconsistent')
+    roster = pd.read_csv(io.StringIO(roster_csv), dtype=str, keep_default_na=False)
+    if len(roster) != roster_manifest['rows']:
+        raise OutputProvenanceError('Roster source row count is inconsistent')
+    if not {'season', 'status', 'full_name'}.issubset(roster.columns):
+        raise OutputProvenanceError('Roster source columns are incomplete')
+    players = reconcile_current_players(parse_espn_player_payload(payload, season), roster, season)
+    coverage = validate_source_coverage(
+        players, season, CoverageRequirements.production(),
+        as_of=_source_timestamp(roster_manifest['fetched_at']),
+    )
+    if (
+        player_input_digest(players) != value.get('players_sha256')
+        or _sha256_json(coverage) != _sha256_json(value.get('coverage_report'))
+    ):
+        raise OutputProvenanceError('Reconstructed player data or coverage disagrees with input snapshot')
+    return FreshInputs(payload, dict(source), roster, dict(roster_manifest), players, coverage)
+
+
+def load_input_snapshot(path: Path, season: int) -> FreshInputs:
+    """Verify a supplied local snapshot and reconstruct scoring inputs offline."""
+    return _read_input_snapshot(json.loads(path.read_text(encoding='utf-8')), season)
+
+
+def save_input_snapshot(path: Path, inputs: FreshInputs, season: int) -> None:
+    """Write an explicitly requested local snapshot without overwriting prior evidence."""
+    value = {
+        'schema_version': 'draft_2026_inputs_v1',
+        'source_manifests': [inputs.source_manifest, inputs.roster_manifest],
+        'espn_payload': inputs.payload,
+        'roster_csv': _roster_csv(inputs.roster),
+        'players_sha256': player_input_digest(inputs.players),
+        'coverage_report': inputs.coverage,
+    }
+    _read_input_snapshot(value, season)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.draft-inputs-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(_canonical_json(value))
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
 
 
 def run_profile(
@@ -649,6 +818,7 @@ def run_profile(
         source_manifest=inputs.source_manifest,
         roster_manifest=inputs.roster_manifest,
         coverage_report=inputs.coverage,
+        players_sha256=player_input_digest(inputs.players),
         code_revision=_git_revision(project_root),
     )
 
@@ -664,13 +834,7 @@ def run_profile(
         json.dumps([inputs.source_manifest, inputs.roster_manifest], indent=2),
         encoding='utf-8',
     )
-    inputs.roster.sort_values(
-        [
-            column
-            for column in ['full_name', 'team', 'position']
-            if column in inputs.roster
-        ]
-    ).to_csv(inputs_dir / 'nfl_roster.csv', index=False)
+    (inputs_dir / 'nfl_roster.csv').write_text(_roster_csv(inputs.roster), encoding='utf-8')
     board.to_csv(outputs_dir / 'draft_board.csv', index=False)
     (outputs_dir / 'dashboard_payload.json').write_text(
         json.dumps(dashboard_payload, indent=2, default=_json_value), encoding='utf-8'

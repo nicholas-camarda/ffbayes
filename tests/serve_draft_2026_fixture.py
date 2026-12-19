@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
 from test_draft_2026_dashboard_service import _players, _profile
+from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
-from ffbayes.draft_2026.dashboard_app import DashboardService, create_http_server
+from ffbayes.draft_2026.dashboard_app import (
+    DashboardService,
+    _checkpoint_filename,
+    create_http_server,
+)
 from ffbayes.draft_2026.pipeline import FreshInputs
 
 players = _players()
@@ -17,14 +23,16 @@ players.loc[players['name'].eq('RB 80'), 'name'] = "Alex Taylor"
 players.loc[players['name'].eq('TE 40'), 'name'] = "Alex Taylor"
 inputs = FreshInputs(
     payload={'players': []},
-    source_manifest={'season': 2026, 'sha256': 'espn-fixture', 'fetched_at': '2026-08-23T00:00:00Z'},
+    source_manifest=fixture_manifest(rows=len(players)),
     roster=pd.DataFrame(),
-    roster_manifest={'season': 2026, 'sha256': 'roster-fixture', 'fetched_at': '2026-08-23T00:00:00Z'},
+    roster_manifest=fixture_manifest(roster=True, rows=len(players)),
     players=players,
-    coverage={'status': 'passed', 'rows': len(players)},
+    coverage=fixture_coverage(players),
 )
 checkpoints = Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-'))
-(checkpoints / '2026-recovery.json').write_text('{bad', encoding='utf-8')
+preview = os.environ.get('FFBAYES_FIXTURE_PREVIEW') == '1'
+if not preview:
+    (checkpoints / _checkpoint_filename(_profile('recovery', 1))).write_text('{bad', encoding='utf-8')
 service = DashboardService(
     inputs,
     [
@@ -35,6 +43,7 @@ service = DashboardService(
     project_root=Path.cwd(),
     run_root=Path.cwd() / 'runtime' / 'runs' / 'browser-fixture',
     code_revision='browser-fixture',
+    can_save_draft=not preview,
     checkpoint_root=checkpoints,
 )
 server = create_http_server(service, 0)

@@ -18,6 +18,29 @@ from ffbayes.draft_2026.pipeline import (
 )
 
 
+def fixture_manifest(*, roster=False, rows=1):
+    season = 2026
+    return {
+        'source': 'nflverse_rosters_via_nflreadpy' if roster else 'espn_fantasy_players',
+        'url': (
+            current_pipeline._roster_url(season) if roster
+            else current_pipeline.ESPN_PLAYER_URL.format(season=season)
+        ),
+        'season': season,
+        'fetched_at': '2026-08-23T00:00:00Z',
+        'sha256': ('b' if roster else 'a') * 64,
+        ('rows' if roster else 'reported_players'): rows,
+    }
+
+
+def fixture_coverage(players):
+    return {
+        'status': 'passed', 'season': 2026, 'rows': len(players),
+        'position_counts': players.groupby('position')['name'].nunique().to_dict(),
+        'projection_counts': players.groupby('position').size().to_dict(),
+        'market_top_n': min(200, len(players)), 'market_coverage': 1.0,
+    }
+
 def _profile() -> LeagueProfile:
     return LeagueProfile.from_mapping(
         {
@@ -75,22 +98,12 @@ def test_dashboard_payload_binds_sources_profile_code_and_board() -> None:
     board.attrs['replacement'] = {'levels': {'WR': 150.0}, 'demand': {'WR': 30}}
     board.attrs['current_pick'] = 4
     board.attrs['next_pick'] = 17
-    source_manifest = {
-        'season': 2026,
-        'sha256': 'abc',
-        'fetched_at': '2026-08-22T12:00:00Z',
-    }
-
     payload = build_dashboard_payload(
         board,
         _profile(),
-        source_manifest=source_manifest,
-        roster_manifest={
-            'season': 2026,
-            'sha256': 'def',
-            'fetched_at': '2026-08-22T12:01:00Z',
-        },
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(board), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
 
@@ -113,7 +126,8 @@ def test_dashboard_payload_rejects_mismatched_or_stale_provenance() -> None:
             'code_revision': 'abc',
             'profile_sha256': 'bad',
             'source_manifests': [
-                {'season': 2025, 'sha256': 'old', 'fetched_at': '2026-06-01T00:00:00Z'}
+                {**fixture_manifest(), 'season': 2025},
+                fixture_manifest(roster=True),
             ],
         },
         'coverage_report': {'status': 'passed'},
@@ -148,13 +162,12 @@ def test_dashboard_renderer_embeds_parseable_validated_payload() -> None:
     board.attrs['replacement'] = {'levels': {'WR': 150.0}, 'demand': {'WR': 30}}
     board.attrs['current_pick'] = 4
     board.attrs['next_pick'] = 17
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         board,
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
 
@@ -171,13 +184,12 @@ def test_dashboard_renderer_embeds_parseable_validated_payload() -> None:
 def test_dashboard_renderer_escapes_case_insensitive_script_breakout_in_json() -> None:
     board = _payload_board()
     board['name'] = ['</ScRiPt><script>window.__escaped = true</script>']
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         board,
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
 
@@ -234,13 +246,12 @@ def _payload_board() -> pd.DataFrame:
 
 
 def test_dashboard_payload_contains_runtime_state_and_stable_player_ids() -> None:
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
 
@@ -261,22 +272,20 @@ def test_export_rejects_rehashed_pick_conflicts(picks):
     board = _payload_board()
     for action, pick in zip(board.attrs['runtime_state']['actions'], picks):
         action['pick'] = pick
-    source = {'season': 2026, 'sha256': 'fixture', 'fetched_at': '2026-08-22T12:00:00Z'}
     with pytest.raises(OutputProvenanceError, match='history'):
         build_dashboard_payload(
-            board, _profile(), source_manifest=source, roster_manifest=source,
-            coverage_report={'status': 'passed'}, code_revision='synthetic',
+            board, _profile(), source_manifest=fixture_manifest(), roster_manifest=fixture_manifest(roster=True),
+            coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64, code_revision='synthetic',
         )
 
 
 def test_output_provenance_rejects_tampered_runtime_state() -> None:
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
     payload['runtime_state']['current_pick'] = 5
@@ -286,13 +295,12 @@ def test_output_provenance_rejects_tampered_runtime_state() -> None:
 
 
 def test_output_provenance_rejects_tampered_analytics() -> None:
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
     payload['analytics']['recommendation']['primary']['name'] = 'tampered'
@@ -302,13 +310,12 @@ def test_output_provenance_rejects_tampered_analytics() -> None:
 
 
 def test_output_provenance_rejects_cross_field_state_mutations() -> None:
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
     payload['current_pick'] = 9
@@ -318,9 +325,9 @@ def test_output_provenance_rejects_cross_field_state_mutations() -> None:
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
     payload['runtime_state']['your_ids'] = []
@@ -331,9 +338,9 @@ def test_output_provenance_rejects_cross_field_state_mutations() -> None:
     payload = build_dashboard_payload(
         _payload_board(),
         _profile(),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
     payload['decision_table'][0]['roster_status'] = 'mine'
@@ -344,15 +351,14 @@ def test_output_provenance_rejects_cross_field_state_mutations() -> None:
 
 def test_analytics_rejects_missing_comparative_metrics() -> None:
     board = _payload_board().drop(columns=['model_rank'])
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
 
     with pytest.raises(OutputProvenanceError, match='model_rank'):
         build_dashboard_payload(
             board,
             _profile(),
-            source_manifest=manifest,
-            roster_manifest={**manifest, 'sha256': 'def'},
-            coverage_report={'status': 'passed'},
+            source_manifest=fixture_manifest(),
+            roster_manifest=fixture_manifest(roster=True),
+            coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
             code_revision='deadbeef',
         )
 
@@ -364,13 +370,12 @@ def test_slot_neutral_static_renderer_shows_explicit_requirement() -> None:
     board.attrs['runtime_state']['draft_slot'] = None
     board['availability_next_pick'] = [float('nan')]
     board['recommendation'] = ['slot_required']
-    manifest = {'season': 2026, 'sha256': 'abc', 'fetched_at': '2026-08-22T12:00:00Z'}
     payload = build_dashboard_payload(
         board,
         LeagueProfile.from_mapping({**_profile().to_dict(), 'draft_slot': None}),
-        source_manifest=manifest,
-        roster_manifest={**manifest, 'sha256': 'def'},
-        coverage_report={'status': 'passed'},
+        source_manifest=fixture_manifest(),
+        roster_manifest=fixture_manifest(roster=True),
+        coverage_report=fixture_coverage(_payload_board()), players_sha256='c' * 64,
         code_revision='deadbeef',
     )
 

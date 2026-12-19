@@ -291,10 +291,11 @@ def test_benchmark_command_writes_reproducible_synthetic_report(tmp_path):
     assert result['manifest']['code_sha256']
 
 
-def test_pre_modeling_checkpoint_restores_saved_selections(tmp_path):
+def test_legacy_checkpoint_preserves_saved_selections_without_revaluing(tmp_path):
     from test_draft_2026_dashboard_service import _players
+    from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
-    from ffbayes.draft_2026.dashboard_app import DashboardService
+    from ffbayes.draft_2026.dashboard_app import DashboardBlockedError, DashboardService
     from ffbayes.draft_2026.pipeline import FreshInputs
 
     p = LeagueProfile.from_mapping(
@@ -328,19 +329,16 @@ def test_pre_modeling_checkpoint_restores_saved_selections(tmp_path):
             'queue_ids': [ids[1]],
         },
     }
-    (checkpoints / f'2026-{p.profile_id}.json').write_text(json.dumps(legacy))
-    manifest = {
-        'season': 2026,
-        'sha256': 'fixture',
-        'fetched_at': '2026-08-23T00:00:00Z',
-    }
+    path = checkpoints / f'2026-{p.profile_id}.json'
+    raw = json.dumps(legacy)
+    path.write_text(raw)
     inputs = FreshInputs(
         payload={},
-        source_manifest=manifest,
+        source_manifest=fixture_manifest(rows=len(frame)),
         roster=pd.DataFrame(),
-        roster_manifest=manifest,
+        roster_manifest=fixture_manifest(roster=True, rows=len(frame)),
         players=frame,
-        coverage={'status': 'passed'},
+        coverage=fixture_coverage(frame),
     )
     service = DashboardService(
         inputs,
@@ -350,14 +348,13 @@ def test_pre_modeling_checkpoint_restores_saved_selections(tmp_path):
         checkpoint_root=checkpoints,
         code_revision='fixture',
     )
-    payload = service.handle_board({'profile_id': p.profile_id})
-    assert payload['runtime_state']['your_ids'] == [ids[0]]
-    assert payload['runtime_state']['queue_ids'] == [ids[1]]
-    assert payload['runtime_state']['draft_slot'] == 2
-    assert payload['current_pick'] == 2
-    assert (
-        service.status_payload()['persistence'][p.profile_id]['status'] == 'recovered'
-    )
+    request = {'profile_id': p.profile_id}
+    with pytest.raises(DashboardBlockedError, match='source-bound replay'):
+        service.handle_board(request)
+    assert path.read_text() == raw
+    payload = service.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert payload['runtime_state']['actions'] == []
+    assert [file.read_text() for file in (checkpoints / 'archive').glob('*.json')] == [raw]
 
 
 def test_asof_report_validates_declared_provenance_without_inventing_it():

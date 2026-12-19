@@ -1,8 +1,7 @@
 # 2026 dashboard output shape
 
-The local dashboard returns this payload from `POST /api/board` and writes the
-same validated shape when a snapshot is exported. Values below are illustrative
-only.
+The local dashboard returns this payload from `POST /api/board`. A private
+snapshot omits the live persistence status. Values below are illustrative.
 
 ## Example payload
 
@@ -41,7 +40,11 @@ only.
     "levels": {"QB": 165.2, "RB": 128.4, "WR": 135.7, "TE": 94.1, "DST": 70.0, "K": 82.0},
     "demand": {"QB": 18, "RB": 48, "WR": 53, "TE": 30, "DST": 12, "K": 12}
   },
-  "coverage_report": {"status": "passed"},
+  "coverage_report": {
+    "status": "passed", "season": 2026, "rows": 1,
+    "position_counts": {"WR": 1}, "projection_counts": {"WR": 1},
+    "market_top_n": 1, "market_coverage": 1.0
+  },
   "decision_table": [
     {
       "board_rank": 1,
@@ -68,13 +71,19 @@ only.
     "roster": [],
     "roster_position_counts": {},
     "queue": [],
-    "freshness": {"generated_at": "2026-08-23T15:00:00+00:00", "coverage_status": "passed", "source_manifests": []}
+    "freshness": {
+      "generated_at": "2026-08-23T15:00:00+00:00",
+      "coverage_status": "passed",
+      "source_manifests": ["<ESPN manifest>", "<nflverse manifest>"]
+    }
   },
   "provenance": {
     "code_revision": "<git revision>",
     "profile_sha256": "<digest>",
     "state_sha256": "<digest>",
     "board_sha256": "<digest>",
+    "players_sha256": "<digest of scoring inputs>",
+    "inputs_sha256": "<digest of both manifests, player digest and coverage>",
     "analytics_sha256": "<digest>",
     "source_manifests": ["<ESPN manifest>", "<nflverse manifest>"]
   }
