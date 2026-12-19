@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import pandas as pd
+import polars as pl
 import pytest
 
 import ffbayes.draft_2026.pipeline as current_pipeline
@@ -532,10 +533,9 @@ def test_current_roster_fetch_disables_and_restores_nflreadpy_cache(
     class Config:
         cache_mode = 'memory'
 
-    class RosterResult:
-        @staticmethod
-        def to_pandas():
-            return pd.DataFrame({'season': [2026]})
+    def load_rosters(seasons):
+        assert seasons == [2026]
+        return pl.DataFrame({'season': [2026, 2026], 'espn_id': ['001', None]})
 
     config = Config()
     updates = []
@@ -546,12 +546,12 @@ def test_current_roster_fetch_disables_and_restores_nflreadpy_cache(
 
     monkeypatch.setattr(current_pipeline, 'get_config', lambda: config)
     monkeypatch.setattr(current_pipeline, 'update_config', fake_update_config)
-    monkeypatch.setattr(
-        current_pipeline.nfl, 'load_rosters', lambda seasons: RosterResult()
-    )
+    monkeypatch.setattr(current_pipeline.nfl, 'load_rosters', load_rosters)
 
     roster = current_pipeline._load_fresh_roster(2026)
 
-    assert roster['season'].tolist() == [2026]
+    assert isinstance(roster, pd.DataFrame)
+    assert roster['season'].tolist() == [2026, 2026]
+    assert roster['espn_id'].tolist() == ['001', None]
     assert str(updates[0]) == 'CacheMode.OFF'
     assert updates[-1] == 'memory'

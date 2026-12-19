@@ -457,6 +457,40 @@ def test_blocked_status_preserves_external_source_failure_details(tmp_path) -> N
     assert status['fallback'] is False
 
 
+@pytest.mark.parametrize('blocked', [False, True])
+def test_first_run_distinguishes_populated_board_from_failed_fetch(
+    service, tmp_path, monkeypatch, blocked
+) -> None:
+    def fetch(season):
+        assert season == 2026
+        if blocked:
+            raise ConnectionError('offline example')
+        return service.fresh_inputs
+
+    def serve(board, **options):
+        assert not options['open_browser']
+        status = board.status_payload()
+        request = {'profile_id': 'demo', 'draft_slot': 1}
+        if blocked:
+            assert status['status'] == 'blocked'
+            assert 'offline example' in status['error']
+            with pytest.raises(DashboardBlockedError):
+                board.handle_board(request)
+        else:
+            assert status['status'] == 'ready'
+            payload = board.handle_board(request)
+            assert payload['current_pick'] == 1
+            assert payload['decision_table']
+            validate_output_provenance(payload)
+        return 0
+
+    monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(dashboard_app, '_load_profiles', lambda _: ([_profile('demo', 2)], None))
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', fetch)
+    monkeypatch.setattr(dashboard_app, 'serve_dashboard', serve)
+    assert dashboard_app.main(['--year', '2026', '--no-browser']) == 0
+
+
 def test_main_classifies_incompatible_profile_scoring_as_local_configuration(
     monkeypatch, tmp_path
 ) -> None:
