@@ -38,23 +38,29 @@ are not part of the public repository.
 
 ## Draft-day workflow
 
-1. Select the profile and confirm its read-only roster/scoring summary.
-2. Enter your draft slot (1 through the configured team count). A new board
-   starts at overall pick 1; set Current overall pick only when joining late or
-   correcting synchronization, then choose **Sync clock**. You can move within
-   an unrecorded gap after the latest selection. To replace a pick, use
-   **Undo last pick** first. Moving the clock back cannot erase a pick.
-3. After each real selection, click **Taken** or **Mine**. The server records
-   the selection at the current pick, advances exactly once, and recalculates
-   the board and analytical panels. **Queue** adds/removes a target without
-   changing the clock.
-4. Use **Undo last pick** to remove the latest recorded selection and restore
-   its pick, availability, and roster state. Reclassifying an existing player
-   between Taken and Mine is a correction and does not consume another pick.
-5. Use the recommendation, evidence, timing frontier, positional cliffs,
-   comparative, roster, queue, freshness, and provenance panels as decision
-   aids. Export a snapshot when you want a durable record of the validated
-   state.
+1. Select your league. Open **League & clock** to check its settings, or
+   choose **Set my slot**. Enter your slot and press **Sync clock**. The
+   overall draft always starts at 1 unless you are joining late.
+2. Read **Best fit** for the roster recommendation. **If you wait** estimates
+   the chance the player is still available at your next pick. This is a
+   market-based estimate. The board gives no guarantee a player will last.
+   Open starter counts show one legal arrangement of your players, filling
+   dedicated positions before flexible spots when the same lineup fits both.
+3. After a pick on the platform, search by name, team abbreviation or position.
+   You can combine terms such as `NE DST`. **Taken** marks an opponent's pick.
+   **Mine** adds the player to your roster. **Queue** only changes your watchlist.
+   All three controls update the local board. They never send a pick.
+4. Press **/** to focus search. If exactly one available player is the only
+   match, **Enter** records Taken and **Shift + Enter** records Mine. With
+   multiple matches, check team and position and select a row. **Esc** clears
+   search and filters. Confirm the last recorded player and clock. To bypass
+   the player rows, tab once from the list filter and press Enter.
+5. For an ownership correction, find the recorded player and select the
+   correct action. To replace the latest selection, choose **Undo last pick**.
+   You can move within an unrecorded gap after the latest selection. Moving
+   the clock back cannot erase a pick.
+6. Expand **Why this pick & alternatives** or the analysis below the board for
+   more detail. Open **League & clock** to export a snapshot or start over.
 
 If another tab changes the draft, reload before trying again. Confirm the
 latest pick and roster before repeating an action. A rejected clock change

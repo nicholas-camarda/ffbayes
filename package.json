@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Reproducible fantasy-football draft board",
   "scripts": {
+    "rehearse": "node tests/rehearse_draft.mjs",
     "smoke": "node tests/dashboard_smoke.mjs",
     "test": "node tests/dashboard_smoke.mjs"
   },

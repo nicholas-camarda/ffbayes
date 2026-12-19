@@ -6,6 +6,8 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
   await page.locator('#ready').waitFor({ state: 'visible' });
+  await page.locator('#analysis > summary').click();
+  await page.locator('#settings-toggle').click();
   for (const panel of ['#recommendation-panel', '#timing-frontier', '#positional-cliffs', '#comparative-explainer', '#roster-panel', '#queue-panel', '#freshness-panel', '#provenance-details']) {
     await page.locator(panel).waitFor({ state: 'visible' });
   }
@@ -70,6 +72,7 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   if (await page.locator('#league').inputValue() !== 'family') throw new Error('Selected league was not preserved after browser reload');
 
   consoleErrors.length = 0;
+  await page.locator('#settings-toggle').click();
   await page.locator('#draft-slot').fill('0');
   await page.locator('#recalculate').click();
   await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('draft_slot'));
@@ -82,6 +85,7 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   const correctedId = await page.locator('#board tr').first().getAttribute('data-player-id');
   await page.locator(`#board tr[data-player-id="${correctedId}"] button[data-action="taken"]`).click();
   await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('Current pick 10'));
+  await page.locator('#settings-toggle').click();
   await page.locator('#snapshot').click();
   await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('Snapshot written'));
   page.once('dialog', (dialog) => dialog.accept());
@@ -111,12 +115,14 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   await other.locator('#status').filter({hasText: 'Reload'}).waitFor();
   await other.reload({waitUntil: 'networkidle'});
   if (await other.locator('#current-pick').inputValue() !== '153') throw new Error('Stale undo consumed a pick');
+  await other.locator('#settings-toggle').click();
   await other.locator('#current-pick').fill('152');
   await other.locator('#sync-clock').click();
   await other.locator('#status').filter({hasText: 'Undo last pick'}).waitFor();
   if (await other.locator('#current-pick').inputValue() !== '153') throw new Error('Rejected rewind changed the visible pick');
   await other.close();
 
+  await page.locator('#settings-toggle').click();
   await current.fill('160');
   await page.locator('#sync-clock').click();
   await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();

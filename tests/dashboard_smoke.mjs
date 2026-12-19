@@ -34,3 +34,4 @@ time.sleep(30)
 
 test('Interactive draft', () => import('./test_draft_2026_dashboard_browser.mjs'));
 test('Hostile text', () => import('./test_draft_2026_dashboard_hostile.mjs'));
+test('Full player search and keyboard picks', () => import('./test_quick_picks.mjs'));
