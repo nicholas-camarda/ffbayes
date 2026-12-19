@@ -56,9 +56,11 @@ from canonical ESPN ID strings to verified scoring-period lists. For example,
 `{"101": [1, 3], "-16002": [1, 2, 3]}` describes different coverage for two
 players. Supply the expected set for every eligible row from independently
 verified schedule and projection coverage information. Scoring checks the
-actual provider period IDs against each player's expected set before applying
-the existing weekly thresholds. Duplicate records and missing or extra periods
-block scoring. Profiles with an empty `bonuses` list require no period mapping.
+actual provider period IDs against each eligible player's expected set before
+applying the weekly thresholds. Empty bye-week records count as absent
+projections. Duplicate period IDs, invalid records, and missing or extra
+projected periods block bonus scoring. Profiles with an empty `bonuses` list
+require only season projections.
 
 ## 4. Demand and replacement
 

@@ -441,3 +441,23 @@ def test_weekly_coverage_needs_expectations_for_every_scored_player() -> None:
     )
     with pytest.raises(SemanticInputError, match='Weekly projection for espn_id 2'):
         score_projections(players, profile)
+
+
+@pytest.mark.parametrize(
+    'stats',
+    [
+        {3: 300, '3': 301},
+        {True: 300},
+        {False: 55},
+        {-3: 300},
+        {'3.5': 300},
+        {' 3 ': 300},
+    ],
+)
+def test_both_scorers_reject_ambiguous_or_malformed_stat_ids(stats):
+    from ffbayes.evaluation import static_v1
+
+    frame = pd.DataFrame([{'position': 'QB', 'projection_stats': stats}])
+    for scorer in (score_projections, static_v1.score_projections):
+        with pytest.raises(SemanticInputError, match='stat|IDs'):
+            scorer(frame, _profile())

@@ -161,18 +161,21 @@ def projection_stats(stats: object, context: str) -> dict[str, float]:
     """Validate a sparse stat record while preserving explicitly reported zeros."""
     if not isinstance(stats, Mapping) or not stats:
         raise SemanticInputError(f'{context} stats are missing or empty')
-    normalized = {str(key): _number(value) for key, value in stats.items()}
-    if (
-        len(normalized) != len(stats)
-        or any(
-            not isinstance(key, (str, Integral)) or not str(key).strip()
-            for key in stats
-        )
-        or not all(map(math.isfinite, normalized.values()))
-    ):
-        raise SemanticInputError(
-            f'{context} stats contain invalid values or duplicate IDs'
-        )
+    normalized: dict[str, float] = {}
+    for raw_key, raw_value in stats.items():
+        key = str(raw_key)
+        if (
+            isinstance(raw_key, (bool, np.bool_))
+            or not isinstance(raw_key, (str, Integral))
+            or not re.fullmatch(r'0|[1-9][0-9]*|[A-Za-z][A-Za-z0-9_]*', key)
+        ):
+            raise SemanticInputError(f'{context} contains an invalid stat ID {raw_key!r}')
+        if key in normalized:
+            raise SemanticInputError(f'{context} contains duplicate stat ID {key!r}')
+        value = _number(raw_value)
+        if not math.isfinite(value):
+            raise SemanticInputError(f'{context} stats contain an invalid value for {key!r}')
+        normalized[key] = value
     return normalized
 
 
@@ -193,14 +196,26 @@ def _verified_weekly_stats(
         or not isinstance(weeks, list)
         or not isinstance(periods, (list, tuple))
         or len(weeks) != len(periods)
-        or not all(_positive_period(period) for period in periods)
-        or len(set(periods)) != len(periods)
-        or set(periods) != set(expected)
     ):
+        raise SemanticInputError(f'{context} coverage requires expected and actual periods')
+    seen: set[int] = set()
+    projected: dict[int, dict[str, float]] = {}
+    for period, week in zip(periods, weeks):
+        if not _positive_period(period):
+            raise SemanticInputError(f'{context} has an invalid scoring period {period!r}')
+        period = int(period)
+        if period in seen:
+            raise SemanticInputError(f'{context} has duplicate scoring period {period}')
+        seen.add(period)
+        if week is None or (isinstance(week, Mapping) and not week):
+            continue
+        projected[period] = projection_stats(week, f'{context} period {period}')
+    if projected.keys() != set(expected):
         raise SemanticInputError(
-            f'{context} coverage must match expected scoring periods {list(expected)}'
+            f'{context} coverage must match expected scoring periods {list(expected)} '
+            f'(received {sorted(projected)})'
         )
-    return [projection_stats(week, context) for week in weeks]
+    return [projected[period] for period in sorted(projected)]
 
 
 def verified_weekly_projections(
@@ -238,29 +253,20 @@ def _season_projection(
 
 
 def _weekly_projections(
-    projections: list[Mapping[str, Any]], context: str
-) -> tuple[list[int], list[dict[str, float]]]:
-    weeks: dict[int, dict[str, float]] = {}
+    projections: list[Mapping[str, Any]],
+) -> tuple[list[Any], list[Any]]:
+    """Retain raw weekly records for bonus scoring after roster reconciliation."""
+    weeks: list[tuple[Any, Any]] = []
     for stat in projections:
         if stat.get('statSplitTypeId') != 1:
             continue
         period = stat.get('scoringPeriodId')
         if type(period) is int and period == 0:
             continue
-        if not _positive_period(period):
-            raise SemanticInputError(
-                f'{context} has an invalid weekly projection period'
-            )
-        period = int(period)
-        if period in weeks:
-            raise SemanticInputError(
-                f'{context} has duplicate weekly projection period {period}'
-            )
-        weeks[period] = projection_stats(
-            stat.get('stats'), f'{context} weekly projection period {period}'
-        )
-    periods = sorted(weeks)
-    return periods, [weeks[period] for period in periods]
+        weeks.append((period, stat.get('stats')))
+    if all(_positive_period(period) for period, _ in weeks):
+        weeks.sort(key=lambda week: week[0])
+    return [period for period, _ in weeks], [stats for _, stats in weeks]
 
 
 def parse_espn_player_payload(payload: Mapping[str, Any], season: int) -> pd.DataFrame:
@@ -315,7 +321,7 @@ def parse_espn_player_payload(payload: Mapping[str, Any], season: int) -> pd.Dat
         season_stats = projection_stats(
             projection.get('stats'), f'{context} season projection'
         )
-        periods, weekly_stats = _weekly_projections(projections, context)
+        periods, weekly_stats = _weekly_projections(projections)
         ownership = player.get('ownership') or {}
         if not isinstance(ownership, Mapping):
             raise SemanticInputError(f'{context} has an invalid ADP ownership record')

@@ -328,7 +328,7 @@ def test_payload_validates_identity_before_coercion(bad_id) -> None:
         )
 
 
-@pytest.mark.parametrize('kind', ['season', 'empty season', 'week', 'fractional week'])
+@pytest.mark.parametrize('kind', ['season', 'empty season'])
 def test_payload_rejects_ambiguous_or_malformed_projections(kind) -> None:
     player = _entry(1, 'Player One', 1)
     other = _entry(2, 'Player Two', 1)
@@ -336,13 +336,8 @@ def test_payload_rejects_ambiguous_or_malformed_projections(kind) -> None:
     season = stats[0]
     if kind == 'season':
         stats.append(dict(season))
-    elif kind == 'empty season':
-        season['stats'] = {}
     else:
-        week = {**season, 'statSplitTypeId': 1, 'scoringPeriodId': 1}
-        stats.extend(
-            [week, {**week, 'scoringPeriodId': 1.5 if kind == 'fractional week' else 1}]
-        )
+        season['stats'] = {}
     with pytest.raises(SemanticInputError, match='[Pp]rojection'):
         parse_espn_player_payload({'players': [player, other]}, 2026)
 
@@ -396,3 +391,67 @@ def test_flat_adp_is_rejected_at_production_position_depth() -> None:
     assert report['projection_counts'] == dict(production.minimum_projections)
     assert report['market_top_n'] == 200
     assert report['market_coverage'] == 1
+
+
+@pytest.mark.parametrize(
+    ('extra_period', 'extra_stats', 'bonus_error'),
+    [
+        (2, {}, None),
+        (1, {'3': 401}, 'duplicate'),
+        (1.5, {'3': 402}, 'invalid'),
+        (2, {'3': 403}, 'coverage'),
+        (2, [], 'stats'),
+        (1, {}, 'duplicate'),
+    ],
+)
+def test_weekly_validation_runs_only_for_reconciled_bonus_scoring(
+    extra_period, extra_stats, bonus_error
+):
+    from test_draft_2026_engine import _profile
+
+    from ffbayes.draft_2026.engine import score_projections
+
+    current = _entry(1, 'Current Quarterback', 1)
+    discarded = _entry(2, 'Discarded Quarterback', 1)
+    for entry, periods in (
+        (current, [(1, {'3': 400}), (extra_period, extra_stats)]),
+        (discarded, [(2, {})]),
+    ):
+        records = entry['player']['stats']
+        for period, stats in periods:
+            records.append(
+                {
+                    **records[0],
+                    'statSplitTypeId': 1,
+                    'scoringPeriodId': period,
+                    'stats': stats,
+                }
+            )
+    parsed = parse_espn_player_payload({'players': [current, discarded]}, 2026)
+    roster = pd.DataFrame(
+        {
+            'espn_id': [1],
+            'full_name': ['Current Quarterback'],
+            'season': [2026],
+            'status': ['ACT'],
+        }
+    )
+    eligible = reconcile_current_players(parsed, roster, 2026)
+    assert eligible['espn_id'].tolist() == [1]
+    assert score_projections(eligible, _profile())['projected_points'].tolist() == [280]
+    profile = _profile(
+        bonuses=[{'stat_id': '3', 'threshold': 300, 'points': 3, 'scope': 'weekly'}],
+        expected_weekly_periods={'1': [1]},
+    )
+    if bonus_error is None:
+        assert score_projections(eligible, profile)['projected_points'].tolist() == [
+            283
+        ]
+        missing = _profile(
+            bonuses=profile.bonuses, expected_weekly_periods={'1': [1, 2]}
+        )
+        with pytest.raises(SemanticInputError, match='coverage'):
+            score_projections(eligible, missing)
+    else:
+        with pytest.raises(SemanticInputError, match=bonus_error):
+            score_projections(eligible, profile)

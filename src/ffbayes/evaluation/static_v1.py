@@ -14,7 +14,13 @@ import numpy as np
 import pandas as pd
 
 from ffbayes.draft_2026.league import LeagueProfile
-from ffbayes.draft_2026.sources import SemanticInputError, verified_weekly_projections
+from ffbayes.draft_2026.sources import (
+    SemanticInputError,
+    projection_stats,
+    validated_adp,
+    validated_player_ids,
+    verified_weekly_projections,
+)
 
 VALUED_POSITIONS = ('QB', 'RB', 'WR', 'TE', 'DST', 'K')
 
@@ -22,12 +28,11 @@ VALUED_POSITIONS = ('QB', 'RB', 'WR', 'TE', 'DST', 'K')
 def _score_stats(
     stats: object, scoring_items: dict[str, float], position_overrides: dict[str, float]
 ) -> float:
-    if not isinstance(stats, dict):
-        return float('nan')
+    values = projection_stats(stats, 'Projection')
     effective_items = {**scoring_items, **position_overrides}
     return float(
         sum(
-            float(stats.get(stat_id, 0.0)) * points
+            values.get(stat_id, 0.0) * points
             for stat_id, points in effective_items.items()
         )
     )
@@ -133,6 +138,8 @@ def calculate_replacement_levels(
         raise SemanticInputError(
             'Cannot calculate replacement levels from an empty pool'
         )
+    validated_player_ids(scored)
+    scored = scored.assign(adp=validated_adp(scored))
     configured_positions = tuple(
         sorted(
             {
