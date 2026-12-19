@@ -75,8 +75,10 @@ requires confirmation and archives the previous checkpoint before creating a
 clean one.
 
 Before the draft, compare your local profile with the league settings on the
-platform. Check scoring weights, team count, snake order, starter and FLEX
-slots, bench, IR and waiver rules. The example has no offensive turnover
+platform. The [offline league rules check](LEAGUE_RULES_CHECK.md) can compare
+supported fields against an authorized local copy. Check scoring weights,
+team count, snake order, starter and FLEX slots, bench, IR and waiver rules.
+The example has no offensive turnover
 penalties. Verify how your league scores interceptions and lost fumbles
 before using it. Check injuries and late news separately.
 

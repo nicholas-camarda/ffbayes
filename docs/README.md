@@ -4,11 +4,14 @@ FFBayes is a local fantasy-football draft board. The public repository contains
 the engine, validation rules, and a generic example league profile; users keep
 their own league settings in ignored `config/leagues/*.local.json` files.
 
-The operator workflow is one command:
+Start the draft dashboard with:
 
 ```bash
 ffbayes dashboard --year 2026
 ```
+
+The [league rules check](LEAGUE_RULES_CHECK.md) compares a profile with a local
+ESPN settings JSON before draft day.
 
 ## Guide map
 

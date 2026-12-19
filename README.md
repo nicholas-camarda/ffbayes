@@ -162,8 +162,9 @@ failure before drafting. A missing module indicates an installation
 problem. The offline checks exercise both a populated board and a failed
 fetch without relying on current-season availability.
 
-The public operator surface is the single `ffbayes dashboard` command. Run
-`ffbayes dashboard --help` for its complete option list.
+Run `ffbayes dashboard --help` for dashboard options. Use the offline
+[`ffbayes check-league` command](docs/LEAGUE_RULES_CHECK.md) to compare a
+profile with an authorized local ESPN settings file before draft day.
 
 ## Documentation
 

@@ -24,6 +24,11 @@ COMMANDS: tuple[CommandSpec, ...] = (
         module='ffbayes.draft_2026.dashboard_app',
         help_text='Start the local 2026 draft dashboard.',
     ),
+    CommandSpec(
+        name='check-league',
+        module='ffbayes.draft_2026.league_check',
+        help_text='Compare a profile with an authorized local ESPN settings JSON.',
+    ),
 )
 
 _COMMAND_BY_NAME = {spec.name: spec for spec in COMMANDS}
@@ -42,12 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level FFBayes CLI parser."""
     parser = argparse.ArgumentParser(
         prog='ffbayes',
-        description='FFBayes draft-day operator command.',
+        description='FFBayes draft-day operator commands.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             'Operator workflow:\n'
             '  ffbayes dashboard --year 2026\n\n'
-            'Run `ffbayes dashboard --help` for dashboard options.'
+            'Run `ffbayes dashboard --help` or `ffbayes check-league --help` for options.'
         ),
     )
     parser.add_argument('--version', action='version', version=f'ffbayes {_version()}')
