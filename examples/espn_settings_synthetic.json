@@ -1,0 +1,54 @@
+{
+  "seasonId": 2026,
+  "settings": {
+    "size": 12,
+    "draftSettings": {"type": "SNAKE"},
+    "rosterSettings": {
+      "lineupSlotCounts": {"0": 1, "2": 2, "4": 2, "6": 1, "16": 1, "17": 1, "20": 6, "21": 1, "23": 1}
+    },
+    "scoringSettings": {
+      "scoringType": "H2H_POINTS",
+      "scoringItems": [
+        {"statId": 3, "points": 0.04},
+        {"statId": 4, "points": 4},
+        {"statId": 20, "points": 0},
+        {"statId": 24, "points": 0.1},
+        {"statId": 25, "points": 6},
+        {"statId": 42, "points": 0.1},
+        {"statId": 43, "points": 6},
+        {"statId": 53, "points": 0.5},
+        {"statId": 72, "points": 0},
+        {"statId": 74, "points": 0, "pointsOverrides": {"5": 5}},
+        {"statId": 76, "points": 0, "pointsOverrides": {"5": -1}},
+        {"statId": 77, "points": 0, "pointsOverrides": {"5": 4}},
+        {"statId": 79, "points": 0, "pointsOverrides": {"5": -1}},
+        {"statId": 80, "points": 1, "pointsOverrides": {"5": 3}},
+        {"statId": 82, "points": 0, "pointsOverrides": {"5": -1}},
+        {"statId": 85, "points": 1, "pointsOverrides": {"5": -1}},
+        {"statId": 86, "points": 0, "pointsOverrides": {"5": 1}},
+        {"statId": 88, "points": 0, "pointsOverrides": {"5": -1}},
+        {"statId": 89, "points": 0, "pointsOverrides": {"16": 10}},
+        {"statId": 90, "points": 0, "pointsOverrides": {"16": 7}},
+        {"statId": 91, "points": 0, "pointsOverrides": {"16": 4}},
+        {"statId": 92, "points": 0, "pointsOverrides": {"16": 1}},
+        {"statId": 93, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 94, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 95, "points": 0, "pointsOverrides": {"16": 2}},
+        {"statId": 96, "points": 0, "pointsOverrides": {"16": 2}},
+        {"statId": 97, "points": 0, "pointsOverrides": {"16": 2}},
+        {"statId": 98, "points": 0, "pointsOverrides": {"16": 2}},
+        {"statId": 99, "points": 0, "pointsOverrides": {"16": 1}},
+        {"statId": 101, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 102, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 103, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 104, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 105, "points": 0, "pointsOverrides": {"16": 6}},
+        {"statId": 121, "points": 0, "pointsOverrides": {"16": 0}},
+        {"statId": 122, "points": 0, "pointsOverrides": {"16": 0}},
+        {"statId": 123, "points": 0, "pointsOverrides": {"16": -1}},
+        {"statId": 124, "points": 0, "pointsOverrides": {"16": -4}},
+        {"statId": 125, "points": 0, "pointsOverrides": {"16": -4}}
+      ]
+    }
+  }
+}

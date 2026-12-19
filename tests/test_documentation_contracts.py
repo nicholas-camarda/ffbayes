@@ -19,6 +19,7 @@ CURRENT_DOCS = [
     DOCS_DIR / 'OUTPUT_EXAMPLES.md',
     DOCS_DIR / 'DASHBOARD_FRONTEND_ARCHITECTURE.md',
     DOCS_DIR / 'EVALUATION_BASELINES.md',
+    DOCS_DIR / 'LEAGUE_RULES_CHECK.md',
 ]
 
 
@@ -59,6 +60,7 @@ def test_docs_index_links_current_guides() -> None:
         'METRIC_REFERENCE.md',
         'OUTPUT_EXAMPLES.md',
         'DASHBOARD_FRONTEND_ARCHITECTURE.md',
+        'LEAGUE_RULES_CHECK.md',
     ]:
         assert filename in text
 
@@ -75,7 +77,7 @@ def test_operator_guide_has_shared_conventions() -> None:
         assert marker in text
 
 
-def test_current_docs_document_one_operator_command_and_generic_profiles() -> None:
+def test_current_docs_document_the_dashboard_and_generic_profiles() -> None:
     combined = '\n'.join(_read(path) for path in CURRENT_DOCS)
     assert combined.count('ffbayes dashboard --year 2026') >= 3
     assert 'example_2026.json' in combined
@@ -107,17 +109,27 @@ def test_current_docs_do_not_advertise_legacy_board_commands() -> None:
 
 
 def test_documented_ffbayes_commands_match_the_public_cli() -> None:
-    public_commands = {'dashboard'}
+    public_commands = {spec.name for spec in cli.COMMANDS}
+    documented = set()
     for path in CURRENT_DOCS:
         for command in _bash_commands(path):
             tokens = shlex.split(command)
             assert tokens[0] == 'ffbayes'
             assert tokens[1] in public_commands
-            assert '--year' in tokens
-            assert tokens[tokens.index('--year') + 1] == '2026'
+            documented.add(tokens[1])
+            if tokens[1] == 'dashboard':
+                assert '--year' in tokens
+                assert tokens[tokens.index('--year') + 1] == '2026'
+            if tokens[1] == 'check-league':
+                assert tokens[2:] == [
+                    '--profile', 'config/leagues/example_2026.json',
+                    '--rules', 'examples/espn_settings_synthetic.json',
+                ]
 
+    assert documented == public_commands == {'dashboard', 'check-league'}
     help_text = cli.build_parser().format_help()
     assert 'ffbayes dashboard --year 2026' in help_text
+    assert 'ffbayes check-league --help' in help_text
     assert 'pre-draft' not in help_text
 
 
