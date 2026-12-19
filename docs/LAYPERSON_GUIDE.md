@@ -7,9 +7,7 @@ at your next pick?
 
 ## Use it
 
-```bash
-ffbayes dashboard --year 2026
-```
+[Try the synthetic demo](DEMO.md#pick-1) or [record a real draft](DASHBOARD_OPERATOR_GUIDE.md#installed-setup-and-season-rollover). Fresh preview is read-only.
 
 Select your local league profile, enter your draft slot and current overall
 pick, then update Taken/Mine/Queue as the draft moves. If the slot is unknown,
@@ -33,7 +31,7 @@ recommendation.
 
 Use the dashboard in this order:
 
-1. Start with **Recommendation**. It is the board's default answer for this
+1. Start with **Best fit**. It is the board's default answer for this
    league and this pick.
 2. Use **Timing frontier** to judge the risk of waiting. **Draft now** means
    estimated availability is below 35%. **Can wait** starts at 35%, well
@@ -43,8 +41,8 @@ Use the dashboard in this order:
    slot 10 of a ten-team snake draft. If you choose someone else at 10,
    no opponent can take this player before 11. Check roster fit again
    after the first pick.
-3. Use **Positional cliffs** to choose between positions. A long bar means the
-   next player at that position represents a larger drop in value.
+3. Use **Positional cliffs** to choose between positions. A long bar means a
+   large gap separates two remaining players. Check where the drop occurs.
 4. Treat **Market vs model** as a question, not a command. The model is this
    league's scoring and roster math. The market is where public drafters are
    currently taking players (ADP, or average draft position). Close markers

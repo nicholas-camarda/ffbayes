@@ -13,6 +13,9 @@ DOCS_DIR = REPO_ROOT / 'docs'
 CURRENT_DOCS = [
     REPO_ROOT / 'README.md',
     DOCS_DIR / 'README.md',
+    DOCS_DIR / 'DEMO.md',
+    DOCS_DIR / 'LAYPERSON_GUIDE.md',
+    DOCS_DIR / 'TECHNICAL_DEEP_DIVE.md',
     DOCS_DIR / 'DASHBOARD_OPERATOR_GUIDE.md',
     DOCS_DIR / 'DATA_LINEAGE_AND_PATHS.md',
     DOCS_DIR / 'METRIC_REFERENCE.md',
@@ -119,6 +122,8 @@ def test_documented_ffbayes_commands_match_the_public_cli() -> None:
             assert tokens[1] in public_commands
             documented.add(tokens[1])
             if tokens[1] == 'dashboard':
+                if tokens[2:] == ['--demo']:
+                    continue
                 assert '--year' in tokens
                 assert tokens[tokens.index('--year') + 1] == '2026'
             if tokens[1] == 'check-league':
@@ -173,13 +178,16 @@ def test_current_docs_do_not_contain_private_workflow_or_stale_trust_language() 
 
 def test_profile_commands_use_the_copy_from_setup() -> None:
     guide = DOCS_DIR / 'DASHBOARD_OPERATOR_GUIDE.md'
-    for path in (REPO_ROOT / 'README.md', guide):
-        profiles = []
-        for command in _bash_commands(path):
-            args = shlex.split(command)
-            if '--profile' in args:
-                profiles.append(args[args.index('--profile') + 1])
-        assert profiles and set(profiles) == {'config/leagues/my-league.local.json'}, path
+    assert _bash_commands(REPO_ROOT / 'README.md', '') == [
+        'python -m pip install .', 'ffbayes dashboard --demo',
+    ]
+    profiles = []
+    for command in _bash_commands(guide, 'ffbayes dashboard'):
+        args = shlex.split(command)
+        assert args[args.index('--project-root') + 1] == '.'
+        if '--profile' in args:
+            profiles.append(args[args.index('--profile') + 1])
+    assert profiles and set(profiles) == {'config/leagues/my-league.local.json'}
     assert 'config/leagues/my-league.local.json' in _read(guide).partition('## First-time setup')[2]
 
 
@@ -212,3 +220,34 @@ def test_baseline_example_runs_inside_the_project(tmp_path, monkeypatch) -> None
         for flag in ('--input', '--output'):
             path = Path(args[args.index(flag) + 1])
             assert path.resolve().is_relative_to(root)
+
+
+def test_demo_guide_matches_the_public_board():
+    guide = _read(DOCS_DIR / 'DEMO.md')
+    for marker in ('Ari Vale', 'Bo Birch', 'Wes North', 'Taken', 'Mine',
+                   'Save private snapshot', 'Ctrl+C', 'pick 19'):
+        assert marker in guide
+    for image in ('desktop.png', 'phone.png'):
+        assert f'(demo/{image})' in guide
+        assert (DOCS_DIR / 'demo' / image).read_bytes().startswith(b'\x89PNG')
+    methods = _read(DOCS_DIR / 'METRIC_REFERENCE.md')
+    for label in ('Back-to-back picks', 'Your last turn', 'No later pick',
+                  'Draft complete', '35%', 'Output map'):
+        assert label in methods
+
+
+def test_walkthrough_links_resolve_on_github_and_pages():
+    for page in [REPO_ROOT / 'README.md', DOCS_DIR / 'README.md', DOCS_DIR / 'DEMO.md',
+                 DOCS_DIR / 'DASHBOARD_OPERATOR_GUIDE.md', DOCS_DIR / 'METRIC_REFERENCE.md']:
+        for link in re.findall(r'\]\(([^)]+)\)', _read(page)):
+            if link.startswith('https://'):
+                continue
+            path, _, anchor = link.partition('#')
+            assert not path.endswith('README.md'), 'Pages serves README indexes at directory URLs'
+            target = (page.parent / path).resolve() if path else page
+            if target.is_dir():
+                target /= 'README.md'
+            assert target.is_relative_to(REPO_ROOT) and target.is_file(), (page, link)
+            if anchor:
+                headings = re.findall(r'^#+ (.+)$', _read(target), re.MULTILINE)
+                assert anchor in {re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings}, link

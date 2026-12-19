@@ -8,10 +8,12 @@ import hashlib
 import json
 import os
 import re
+import signal
 import tempfile
 import threading
 import webbrowser
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -186,6 +188,7 @@ class DashboardService:
         snapshot_path: Path | None = None,
         recording_id: str | None = None,
         offline: bool = False,
+        demo: bool = False,
         can_save_draft: bool = True,
         checkpoint_root: Path | None = None,
         blocked_error: str | None = None,
@@ -219,6 +222,7 @@ class DashboardService:
         self.run_root = run_root
         self.code_revision = code_revision
         self.offline = offline
+        self.demo = demo
         self.can_save_draft = can_save_draft
         self.blocked_error = blocked_error
         self.blocked_details = dict(blocked_details or {})
@@ -705,9 +709,10 @@ class DashboardService:
             coverage_report=fresh_inputs.coverage,
             players_sha256=players_sha256,
             code_revision=self.code_revision,
+            demo=self.demo,
         )
         payload['open_starters'] = _open_starters(board, profile)
-        payload['input_mode'] = 'offline' if self.offline else 'fresh'
+        payload['input_mode'] = 'demo' if self.demo else 'offline' if self.offline else 'fresh'
         payload['persistence'] = self._persistence_payload(profile.profile_id)
         return payload
 
@@ -868,7 +873,7 @@ def _export_evidence(
         publish(directory / f'{name}.json', json.dumps(data, indent=2, sort_keys=True) + '\n')
 
 
-def _dashboard_html(season: int = 2026) -> str:
+def _dashboard_html(season: int = 2026, *, demo: bool = False) -> str:
     return r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FFBayes __SEASON__ Draft War Room</title>
@@ -1039,6 +1044,7 @@ summary:hover{color:#fff}
     <select id="league" aria-label="League"></select>
     <button id="settings-toggle" aria-controls="settings-panel" aria-expanded="false">League &amp; clock</button>
   </header>
+  __DEMO_NOTICE__
   <p id="preview-note" class="notice" hidden>Read-only preview. Restart with <code>--record</code>, <code>--save-input-snapshot</code> to record a draft.</p>
   <div id="settings-panel" hidden>
     <div class="controls">
@@ -1136,15 +1142,16 @@ function labelLeagues(){
     leagues.forEach((league,index)=>{league.label=(index+1)+'. '+identified(league);});
   }
 }
-function rememberedLeague(){try{return localStorage.getItem('ffbayes-profile')}catch(_){return null;}}
-function rememberLeague(profileId){try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
+const demo=__DEMO__;
+function rememberedLeague(){if(demo)return null;try{return localStorage.getItem('ffbayes-profile')}catch(_){return null;}}
+function rememberLeague(profileId){if(demo)return;try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
 function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.label+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
 function requestClock(){return{profile_id:$('league').value,draft_slot:$('draft-slot').value===''?null:Number($('draft-slot').value),current_pick:Number($('current-pick').value||1)};}
 async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error||'Request failed'),{conflict:response.status===409});return data;}
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
 function item(row,extra){const node=document.createElement('div');node.className='list-item';node.textContent=row.name+' · '+row.position+' · score '+fmt(row.vor??row.contextual_score)+' · '+(extra||row.recommendation);return node;}
 function metric(label,value){const node=document.createElement('div');node.className='health-metric';const strong=document.createElement('strong');strong.textContent=value;const text=document.createElement('span');text.textContent=label;node.append(strong,text);return node;}
-function renderHealth(){const report=currentPayload.coverage_report||{};const provenance=currentPayload.provenance||{};const rows=Number(report.rows||currentPayload.decision_table?.length||0);const market=report.market_coverage==null?'—':fmt(Number(report.market_coverage)*100,0)+'%';const projectionCounts=Object.values(report.projection_counts||{}).map(Number);const projectionRows=projectionCounts.length?projectionCounts.reduce((a,b)=>a+b,0):rows;const date=currentPayload.generated_at?new Date(currentPayload.generated_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'—';$('freshness').textContent=(currentPayload.input_mode==='offline'?'Offline replay · ':'Fresh ')+rows+'-player board · generated '+date+' · season '+esc(report.season||'__SEASON__');const passed=report.status==='passed';$('freshness-status').textContent=passed?'Validated':'Blocked';$('freshness-status').className='health-badge '+(passed?'':'warn');const metrics=$('freshness-metrics');metrics.replaceChildren(metric('Validated players',rows),metric('Market / ADP coverage',market),metric('Projected player rows',projectionRows),metric('Source season',report.season||'—'));const sources=$('source-list');sources.replaceChildren();const manifests=provenance.source_manifests||[];const defaults=['Player pool','Roster status'];for(const [index,manifest] of manifests.entries()){const chip=document.createElement('span');chip.className='source-chip';const name=String(manifest.source||defaults[index]||'Public input').replaceAll('_',' ');chip.textContent=name+(manifest.cache_mode?' · '+manifest.cache_mode:'');sources.appendChild(chip);}if(!manifests.length){const chip=document.createElement('span');chip.className='source-chip';chip.textContent='Public inputs';sources.appendChild(chip);}$('provenance').textContent=JSON.stringify(provenance,null,2);}
+function renderHealth(){const report=currentPayload.coverage_report||{};const provenance=currentPayload.provenance||{};const rows=Number(report.rows||currentPayload.decision_table?.length||0);const market=report.market_coverage==null?'—':fmt(Number(report.market_coverage)*100,0)+'%';const projectionCounts=Object.values(report.projection_counts||{}).map(Number);const projectionRows=projectionCounts.length?projectionCounts.reduce((a,b)=>a+b,0):rows;const date=currentPayload.generated_at?new Date(currentPayload.generated_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'—';$('freshness').textContent=(demo?'Synthetic demo · ':currentPayload.input_mode==='offline'?'Offline replay · ':'Fresh ')+rows+'-player board · generated '+date+' · season '+esc(report.season||'__SEASON__');const passed=report.status==='passed';$('freshness-status').textContent=passed?'Validated':'Blocked';$('freshness-status').className='health-badge '+(passed?'':'warn');const metrics=$('freshness-metrics');metrics.replaceChildren(metric('Validated players',rows),metric('Market / ADP coverage',market),metric('Projected player rows',projectionRows),metric('Source season',report.season||'—'));const sources=$('source-list');sources.replaceChildren();const manifests=provenance.source_manifests||[];const defaults=['Player pool','Roster status'];for(const [index,manifest] of manifests.entries()){const chip=document.createElement('span');chip.className='source-chip';const name=String(manifest.source||defaults[index]||'Public input').replaceAll('_',' ');chip.textContent=name+(manifest.cache_mode?' · '+manifest.cache_mode:'');sources.appendChild(chip);}if(!manifests.length){const chip=document.createElement('span');chip.className='source-chip';chip.textContent='Public inputs';sources.appendChild(chip);}$('provenance').textContent=JSON.stringify(provenance,null,2);}
 function timingLabel(){
   return {back_to_back:'Back-to-back picks', slot_required:'Draft slot required', last_turn:'Your last turn',
     no_later_pick:'No later pick', draft_complete:'Draft complete', active:'Unavailable'}[currentPayload.timing_status];
@@ -1498,13 +1505,20 @@ $('board').addEventListener('click',event=>{
   perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
 });
 (async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
-</script></body></html>""".replace('__SEASON__', str(season))
+</script></body></html>""".replace('__SEASON__', str(season)).replace('__DEMO__', json.dumps(demo)).replace(
+        '__DEMO_NOTICE__',
+        '<p class="notice">Synthetic demo · Ctrl+C in the terminal clears picks and exports.</p>'
+        if demo else '',
+    )
 
 
 def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTTPServer:
     """Create a loopback-only HTTP server for the dashboard service."""
 
     class Handler(BaseHTTPRequestHandler):
+        # Bound idle browser connections while demo shutdown waits for active writes.
+        timeout = 5 if service.demo else None
+
         def _send(self, status: int, value: object, content_type: str = 'application/json') -> None:
             if content_type == 'application/json':
                 body = json.dumps(value, sort_keys=True).encode('utf-8')
@@ -1518,7 +1532,7 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == '/':
-                self._send(200, _dashboard_html(service.season), 'text/html')
+                self._send(200, _dashboard_html(service.season, demo=service.demo), 'text/html')
             elif self.path == '/api/status':
                 self._send(200, service.status_payload())
             elif self.path == '/api/leagues':
@@ -1555,7 +1569,11 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    if service.demo:
+        # Finish outstanding actions before deleting their temporary files.
+        server.daemon_threads = False
+    return server
 
 
 def serve_dashboard(
@@ -1665,13 +1683,14 @@ def _require_private_file(path: Path) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Start the local draft dashboard.')
-    parser.add_argument('--year', type=int, required=True)
-    parser.add_argument('--project-root', type=Path, help='Data directory (required for installed wheels)')
+    parser.add_argument('--year', type=int, help='Required outside the demo')
+    parser.add_argument('--project-root', type=Path, help='Data directory (required for installed wheels outside the demo)')
     parser.add_argument('--profile', action='append', type=Path)
     parser.add_argument('--output-root', type=Path)
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--no-browser', action='store_true')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--demo', action='store_true', help='Practice offline with temporary synthetic picks and exports')
     mode.add_argument('--record', action='store_true', help='Start a new draft with private replay inputs')
     mode.add_argument('--resume', action='store_true', help='Verify and reopen the recorded draft offline')
     mode.add_argument('--input-snapshot', type=Path, help='Use this local input snapshot offline')
@@ -1685,6 +1704,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.demo:
+        if args.year is not None or args.project_root or args.profile or args.output_root or args.save_input_snapshot:
+            parser.error('--demo accepts only --port and --no-browser')
+        from .demo import demo_inputs
+
+        inputs, profile = demo_inputs()
+        with ExitStack() as session:
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGHUP, signal.SIGTERM):
+                    previous = signal.signal(signum, signal.default_int_handler)
+                    session.callback(signal.signal, signum, previous)
+            root = Path(session.enter_context(tempfile.TemporaryDirectory(prefix='ffbayes-demo-')))
+            service = DashboardService(
+                inputs, [profile], project_root=root, run_root=root / 'exports',
+                code_revision=_git_revision(root), demo=True,
+            )
+            print('Synthetic demo. Closing the tab keeps the server running. Ctrl+C clears picks and exports.')
+            return serve_dashboard(service, port=args.port, open_browser=not args.no_browser)
+    if args.year is None:
+        parser.error('--year is required outside the demo')
     if args.input_snapshot is not None and args.save_input_snapshot is not None:
         parser.error('--save-input-snapshot requires a fresh run')
     automatic = args.record or args.resume

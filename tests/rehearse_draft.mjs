@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { withDashboard } from './browser_fixture.mjs';
+import { demoCommand, withDashboard } from './browser_fixture.mjs';
 
 // Ten teams, sixteen rounds, manager at two. Reserve a legal roster up front.
 // Other teams take the highest remaining initial rank, except for a late-ranked opener.
@@ -24,13 +24,13 @@ function plannedPicks(rows) {
 }
 
 for (const width of [1440,390]) {
-  await withDashboard('tests/serve_draft_2026_fixture.py',async(browser,port)=>{
+  await withDashboard(demoCommand,async(browser,port)=>{
     const page = await browser.newPage({viewport:{width,height:width===390 ? 844 : 900}});
     const url = 'http://127.0.0.1:'+port+'/';
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url,{waitUntil:'networkidle'});
-    await page.locator('#set-slot').click();
+    await page.locator('#settings-toggle').click();
     await page.locator('#draft-slot').fill('2');
     async function update(path, act) {
       const [response] = await Promise.all([page.waitForResponse(r=>r.url()===url+path), act()]);
