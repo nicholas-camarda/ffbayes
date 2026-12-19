@@ -457,3 +457,55 @@ def test_signed_espn_defenses_pass_model_and_baseline():
     assert result.simulations
     for simulation in result.simulations:
         assert any(pick.player_id < 0 for pick in simulation.picks)
+
+
+def test_frozen_scoring_normalizes_integer_stat_keys_without_changing_rank():
+    from ffbayes.evaluation import static_v1
+
+    p = profile(scoring_items={'3': 1.0})
+    frame = players()
+    frame['adp'] = frame['adp'].replace({2.0: 1.0})
+    frame['projection_stats'] = [{3: value} for value in frame['projected_points']]
+    scored = static_v1.score_projections(frame, p)
+    assert scored['projected_points'].tolist() == frame['projected_points'].tolist()
+    canonical = frame.assign(
+        projection_stats=[{'3': value} for value in frame['projected_points']]
+    )
+    assert simulate_snake_draft(
+        frame, p, policy='legacy_ffbayes'
+    ) == simulate_snake_draft(canonical, p, policy='legacy_ffbayes')
+
+
+@pytest.mark.parametrize(
+    ('column', 'value', 'error'),
+    [
+        ('adp', True, 'ADP'),
+        ('adp', 20.0, 'flat'),
+        ('espn_id', True, 'espn_id'),
+        ('espn_id', '100.00000000000000001', 'espn_id'),
+    ],
+)
+@pytest.mark.parametrize('entry', ['replacement', 'simulation', 'evaluation'])
+def test_public_evaluation_market_checks_reject_invalid_raw_input(
+    column, value, error, entry
+):
+    from ffbayes.draft_2026.sources import SemanticInputError
+    from ffbayes.evaluation import static_v1
+
+    frame = players()
+    if error == 'flat':
+        frame[column] = value
+    else:
+        frame[column] = frame[column].astype(object)
+        frame.at[0, column] = value
+    if entry == 'replacement':
+        with pytest.raises(SemanticInputError, match=error):
+            static_v1.calculate_replacement_levels(frame, profile())
+    elif entry == 'simulation':
+        with pytest.raises(EvaluationInputError, match=error):
+            simulate_snake_draft(frame, profile(), policy='legacy_ffbayes')
+    else:
+        with pytest.raises(EvaluationInputError, match=error):
+            evaluate_baselines(
+                frame, profile(), policies=['legacy_ffbayes'], synthetic=True
+            )

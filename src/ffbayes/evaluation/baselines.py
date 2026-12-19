@@ -28,6 +28,11 @@ from ffbayes.draft_2026.rules import (
     rules_for_profile,
     validate_complete_roster,
 )
+from ffbayes.draft_2026.sources import (
+    SemanticInputError,
+    validated_adp,
+    validated_player_ids,
+)
 from ffbayes.evaluation import static_v1
 from ffbayes.evaluation.rolling import evaluation_manifest, validate_as_of_inputs
 
@@ -96,27 +101,15 @@ def _validate_players(players: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise EvaluationInputError(f'evaluation players are missing columns: {missing}')
     frame = players.copy()
-    ids = pd.to_numeric(frame['espn_id'], errors='coerce')
-    if (
-        frame['espn_id'].map(lambda x: isinstance(x, (bool, np.bool_))).any()
-        or ids.isna().any()
-        or (~np.isfinite(ids)).any()
-        or ids.duplicated().any()
-        or (ids == 0).any()
-        or (ids != ids.round()).any()
-    ):
-        raise EvaluationInputError(
-            'evaluation players require unique nonzero integer espn_id values'
-        )
+    try:
+        frame['espn_id'] = validated_player_ids(frame)
+        frame['adp'] = validated_adp(frame)
+    except SemanticInputError as exc:
+        raise EvaluationInputError(str(exc)) from exc
     points = pd.to_numeric(frame['projected_points'], errors='coerce')
-    adp = pd.to_numeric(frame['adp'], errors='coerce')
     if points.isna().any() or (~np.isfinite(points)).any() or (points < 0).any():
         raise EvaluationInputError('projected_points must be finite and non-negative')
-    if adp.isna().any() or (~np.isfinite(adp)).any() or (adp <= 0).any():
-        raise EvaluationInputError('adp must be finite and positive')
     frame['projected_points'] = points.astype(float)
-    frame['adp'] = adp.astype(float)
-    frame['espn_id'] = ids.astype(int)
     frame['position'] = frame['position'].astype(str).str.upper()
     return frame
 

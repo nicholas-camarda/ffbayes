@@ -11,11 +11,13 @@ flow and equations so a reviewer can follow a row from inputs to recommendation.
 1. Fetch the public ESPN fantasy feed for the requested season.
 2. Fetch the current nflverse roster release and reconcile stable identities,
    positions, active status, and team status.
-3. Parse projected statistics and ADP. Require minimum current-player,
-   projection, and market coverage by position.
-4. Reject retired, historical-only, inactive, duplicate, season-mismatched, or
-   missing-ADP rows. Required transport or semantic failures produce a blocked
-   service rather than an older or neutralized board.
+3. Parse projected statistics and ADP. Require minimum current-player and
+   projection depth by position.
+4. Require unique nonzero integral ESPN IDs, including signed defense IDs.
+   Every eligible player must have finite positive ADP and a timestamp within
+   the freshness window ending at validation time. Equal ADP values may occur
+   across players, and the feed must contain at least two distinct values.
+   Required transport or semantic failures block the service.
 5. Load one or more explicit `LeagueProfile` objects. The checked-in
    `config/leagues/example_2026.json` is only a portable template; ignored
    `*.local.json` files carry a user's actual settings.
@@ -45,8 +47,20 @@ P_i = Σ_s projection_{i,s} × effective_weight_s + weekly_bonus_points_i
 
 `effective_weight_s` is the profile's position-specific override when one is
 configured, otherwise the global scoring weight. Weekly bonuses are evaluated
-from weekly projection stats. The scoring stage rejects missing, negative, or
-non-finite output.
+from weekly projection stats. A sparse projection can omit stat categories for
+other positions. An empty record or a supplied non-finite stat blocks scoring.
+An explicit zero contributes zero points.
+
+A profile with weekly bonuses must supply `expected_weekly_periods`, a mapping
+from canonical ESPN ID strings to verified scoring-period lists. For example,
+`{"101": [1, 3], "-16002": [1, 2, 3]}` describes different coverage for two
+players. Supply the expected set for every eligible row from independently
+verified schedule and projection coverage information. Scoring checks the
+actual provider period IDs against each eligible player's expected set before
+applying the weekly thresholds. Empty bye-week records count as absent
+projections. Duplicate period IDs, invalid records, and missing or extra
+projected periods block bonus scoring. Profiles with an empty `bonuses` list
+require only season projections.
 
 ## 4. Demand and replacement
 

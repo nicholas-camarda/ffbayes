@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from numbers import Integral, Real
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, TypeGuard
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -126,40 +130,143 @@ def _roster_match_agrees(
     return not require_team or candidate_team in player_teams
 
 
+def _espn_id(value: Any) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise SemanticInputError('espn_id must be a nonzero integer')
+    if isinstance(value, Integral) or (
+        isinstance(value, str) and re.fullmatch(r'[+-]?[0-9]+', value.strip())
+    ):
+        result = int(value)
+    elif (
+        isinstance(value, Real) and math.isfinite(value) and value == math.floor(value)
+    ):
+        result = int(math.floor(value))
+    else:
+        raise SemanticInputError('espn_id must be a nonzero integer')
+    if not -(2**63) <= result < 2**63 or result == 0:
+        raise SemanticInputError('espn_id must be a nonzero signed 64-bit integer')
+    return result
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
+def projection_stats(stats: object, context: str) -> dict[str, float]:
+    """Validate a sparse stat record while preserving explicitly reported zeros."""
+    if not isinstance(stats, Mapping) or not stats:
+        raise SemanticInputError(f'{context} stats are missing or empty')
+    normalized: dict[str, float] = {}
+    for raw_key, raw_value in stats.items():
+        key = str(raw_key)
+        if (
+            isinstance(raw_key, (bool, np.bool_))
+            or not isinstance(raw_key, (str, Integral))
+            or not re.fullmatch(r'0|[1-9][0-9]*|[A-Za-z][A-Za-z0-9_]*', key)
+        ):
+            raise SemanticInputError(f'{context} contains an invalid stat ID {raw_key!r}')
+        if key in normalized:
+            raise SemanticInputError(f'{context} contains duplicate stat ID {key!r}')
+        value = _number(raw_value)
+        if not math.isfinite(value):
+            raise SemanticInputError(f'{context} stats contain an invalid value for {key!r}')
+        normalized[key] = value
+    return normalized
+
+
+def _positive_period(value: object) -> TypeGuard[Integral]:
+    return (
+        isinstance(value, Integral)
+        and not isinstance(value, (bool, np.bool_))
+        and int(value) > 0
+    )
+
+
+def _verified_weekly_stats(
+    weeks: object, periods: object, expected: tuple[int, ...], player_id: object
+) -> list[dict[str, float]]:
+    context = f'Weekly projection for espn_id {player_id}'
+    if (
+        not expected
+        or not isinstance(weeks, list)
+        or not isinstance(periods, (list, tuple))
+        or len(weeks) != len(periods)
+    ):
+        raise SemanticInputError(f'{context} coverage requires expected and actual periods')
+    seen: set[int] = set()
+    projected: dict[int, dict[str, float]] = {}
+    for period, week in zip(periods, weeks):
+        if not _positive_period(period):
+            raise SemanticInputError(f'{context} has an invalid scoring period {period!r}')
+        period = int(period)
+        if period in seen:
+            raise SemanticInputError(f'{context} has duplicate scoring period {period}')
+        seen.add(period)
+        if week is None or (isinstance(week, Mapping) and not week):
+            continue
+        projected[period] = projection_stats(week, f'{context} period {period}')
+    if projected.keys() != set(expected):
+        raise SemanticInputError(
+            f'{context} coverage must match expected scoring periods {list(expected)} '
+            f'(received {sorted(projected)})'
+        )
+    return [projected[period] for period in sorted(projected)]
+
+
+def verified_weekly_projections(
+    frame: pd.DataFrame, expected: Mapping[str, tuple[int, ...]]
+) -> pd.Series:
+    required = {'espn_id', 'weekly_projection_stats', 'weekly_projection_periods'}
+    if not required.issubset(frame.columns):
+        missing = sorted(required.difference(frame.columns))
+        raise SemanticInputError(
+            f'Weekly projection coverage requires columns: {missing}'
+        )
+    ids = validated_player_ids(frame)
+    return frame.assign(espn_id=ids).apply(
+        lambda row: _verified_weekly_stats(
+            row['weekly_projection_stats'],
+            row['weekly_projection_periods'],
+            expected.get(str(row['espn_id']), ()),
+            row['espn_id'],
+        ),
+        axis=1,
+    )
+
+
 def _season_projection(
-    player: Mapping[str, Any], season: int
+    projections: list[Mapping[str, Any]], context: str
 ) -> Mapping[str, Any] | None:
     matches = [
         stat
-        for stat in player.get('stats', [])
-        if stat.get('seasonId') == season
-        and stat.get('statSourceId') == 1
-        and stat.get('statSplitTypeId') == 0
-        and stat.get('scoringPeriodId') == 0
-        and bool(stat.get('stats'))
+        for stat in projections
+        if stat.get('statSplitTypeId') == 0 and stat.get('scoringPeriodId') == 0
     ]
-    if len(matches) != 1:
-        return None
-    return matches[0]
+    if len(matches) > 1:
+        raise SemanticInputError(f'{context} has duplicate season projection records')
+    return matches[0] if matches else None
 
 
 def _weekly_projections(
-    player: Mapping[str, Any], season: int
-) -> list[dict[str, float]]:
-    weeks = [
-        stat
-        for stat in player.get('stats', [])
-        if stat.get('seasonId') == season
-        and stat.get('statSourceId') == 1
-        and stat.get('statSplitTypeId') == 1
-        and int(stat.get('scoringPeriodId') or 0) > 0
-        and bool(stat.get('stats'))
-    ]
-    weeks.sort(key=lambda stat: int(stat['scoringPeriodId']))
-    return [
-        {str(key): float(value) for key, value in stat['stats'].items()}
-        for stat in weeks
-    ]
+    projections: list[Mapping[str, Any]],
+) -> tuple[list[Any], list[Any]]:
+    """Retain raw weekly records for bonus scoring after roster reconciliation."""
+    weeks: list[tuple[Any, Any]] = []
+    for stat in projections:
+        if stat.get('statSplitTypeId') != 1:
+            continue
+        period = stat.get('scoringPeriodId')
+        if type(period) is int and period == 0:
+            continue
+        weeks.append((period, stat.get('stats')))
+    if all(_positive_period(period) for period, _ in weeks):
+        weeks.sort(key=lambda week: week[0])
+    return [period for period, _ in weeks], [stats for _, stats in weeks]
 
 
 def parse_espn_player_payload(payload: Mapping[str, Any], season: int) -> pd.DataFrame:
@@ -171,43 +278,72 @@ def parse_espn_player_payload(payload: Mapping[str, Any], season: int) -> pd.Dat
     rows: list[dict[str, Any]] = []
     for entry in players:
         player = entry.get('player', entry) if isinstance(entry, Mapping) else {}
+        if not isinstance(player, Mapping) or player.get('active') is not True:
+            continue
         raw_position = player.get('defaultPositionId')
         position = (
-            ESPN_POSITION_IDS.get(raw_position)
-            if isinstance(raw_position, int)
-            else None
+            ESPN_POSITION_IDS.get(raw_position) if type(raw_position) is int else None
         )
-        projection = _season_projection(player, season)
+        raw_team = player.get('proTeamId')
         if (
             position is None
-            or player.get('active') is not True
-            or not player.get('proTeamId')
-            or projection is None
+            or raw_team is None
+            or (raw_team == 0 and type(raw_team) is int)
         ):
             continue
 
+        raw_stats = player.get('stats', [])
+        if not isinstance(raw_stats, list) or not all(
+            isinstance(stat, Mapping) for stat in raw_stats
+        ):
+            raise SemanticInputError(
+                'ESPN projection records must be a list of objects'
+            )
+        projections = [
+            stat
+            for stat in raw_stats
+            if stat.get('seasonId') == season and stat.get('statSourceId') == 1
+        ]
+        context = f'ESPN espn_id {player.get("id")!r}'
+        projection = _season_projection(projections, context)
+        if projection is None:
+            continue
+
+        player_id = _espn_id(player.get('id'))
+        name = player.get('fullName')
+        if not isinstance(name, str) or not name.strip():
+            raise SemanticInputError(f'{context} has an invalid player name')
+        if not _positive_period(raw_team):
+            raise SemanticInputError(f'{context} has an invalid pro_team_id')
+        points = _number(projection.get('appliedTotal'))
+        if not math.isfinite(points):
+            raise SemanticInputError(f'{context} has invalid season projection points')
+        season_stats = projection_stats(
+            projection.get('stats'), f'{context} season projection'
+        )
+        periods, weekly_stats = _weekly_projections(projections)
         ownership = player.get('ownership') or {}
-        market_date = ownership.get('date')
+        if not isinstance(ownership, Mapping):
+            raise SemanticInputError(f'{context} has an invalid ADP ownership record')
+        market_date = _number(ownership.get('date'))
         rows.append(
             {
-                'espn_id': int(player['id']),
-                'name': str(player.get('fullName') or '').strip(),
-                'normalized_name': _normalize_name(player.get('fullName')),
+                'espn_id': player_id,
+                'name': name.strip(),
+                'normalized_name': _normalize_name(name),
                 'position': position,
-                'pro_team_id': int(player['proTeamId']),
-                'projection_season': int(projection['seasonId']),
-                'projected_points_standard': float(projection['appliedTotal']),
-                'projection_stats': {
-                    str(key): float(value)
-                    for key, value in (projection.get('stats') or {}).items()
-                },
-                'weekly_projection_stats': _weekly_projections(player, season),
-                'adp': pd.to_numeric(
-                    ownership.get('averageDraftPosition'), errors='coerce'
-                ),
+                'pro_team_id': raw_team,
+                'projection_season': season,
+                'projected_points_standard': points,
+                'projection_stats': season_stats,
+                'weekly_projection_stats': weekly_stats,
+                'weekly_projection_periods': periods,
+                'adp': _number(ownership.get('averageDraftPosition')),
                 'adp_updated_at': (
-                    pd.to_datetime(market_date, unit='ms', utc=True)
-                    if market_date is not None
+                    pd.to_datetime(
+                        int(market_date), unit='ms', utc=True, errors='coerce'
+                    )
+                    if math.isfinite(market_date) and market_date.is_integer()
                     else pd.NaT
                 ),
                 'market_rank_standard': pd.to_numeric(
@@ -290,6 +426,32 @@ def reconcile_current_players(
     return frame.reset_index(drop=True)
 
 
+def validated_adp(frame: pd.DataFrame) -> pd.Series:
+    if 'adp' not in frame:
+        raise SemanticInputError('ADP coverage is missing')
+    adp = frame['adp'].map(_number)
+    if adp.isna().any():
+        raise SemanticInputError('ADP coverage contains missing ADP or invalid values')
+    if (~np.isfinite(adp) | adp.le(0)).any():
+        raise SemanticInputError(
+            'ADP coverage requires finite positive values for every current player'
+        )
+    if adp.nunique() < 2:
+        raise SemanticInputError('ADP feed is flat across the current player universe')
+    return adp
+
+
+def validated_player_ids(frame: pd.DataFrame) -> pd.Series:
+    if 'espn_id' not in frame:
+        raise SemanticInputError('Current player universe is missing espn_id')
+    ids = frame['espn_id'].map(_espn_id)
+    if ids.duplicated().any():
+        raise SemanticInputError(
+            'Current player universe contains duplicate espn_id values'
+        )
+    return ids
+
+
 def validate_source_coverage(
     frame: pd.DataFrame,
     season: int,
@@ -300,11 +462,27 @@ def validate_source_coverage(
     """Validate season, eligibility, positional depth, projections, and ADP."""
     if frame.empty:
         raise SemanticInputError('Current player universe is empty')
-    if 'espn_id' not in frame:
-        raise SemanticInputError('Current player universe is missing espn_id')
-    stable_ids = pd.to_numeric(frame['espn_id'], errors='coerce')
-    if stable_ids.isna().any() or stable_ids.duplicated().any():
-        raise SemanticInputError('Current player universe has invalid espn_id values')
+    validated_player_ids(frame)
+    required = {
+        'name',
+        'position',
+        'projection_season',
+        'eligibility_status',
+        'adp_updated_at',
+    }
+    missing = required.difference(frame.columns)
+    if missing:
+        raise SemanticInputError(
+            f'Current player universe is missing columns: {sorted(missing)}'
+        )
+    if not frame['position'].isin(ESPN_POSITION_IDS.values()).all():
+        raise SemanticInputError('Current player universe has an invalid position')
+    if (
+        not frame['name']
+        .map(lambda name: isinstance(name, str) and bool(name.strip()))
+        .all()
+    ):
+        raise SemanticInputError('Current player universe has an invalid player name')
     if not frame['projection_season'].eq(season).all():
         raise SemanticInputError(f'Projection season does not equal {season}')
     if not frame['eligibility_status'].eq('current').all():
@@ -323,13 +501,12 @@ def validate_source_coverage(
             f'Current-player coverage is inadequate: {shallow_players}'
         )
 
+    raw_points = frame.get('projected_points', frame.get('projected_points_standard'))
+    if raw_points is None:
+        raise SemanticInputError('Projection points are missing')
+    valid_projection = np.isfinite(raw_points.map(_number))
     projection_counts = (
-        frame.assign(
-            valid_projection=pd.to_numeric(
-                frame.get('projected_points', frame.get('projected_points_standard')),
-                errors='coerce',
-            ).notna()
-        )
+        frame.assign(valid_projection=valid_projection)
         .groupby('position')['valid_projection']
         .sum()
         .astype(int)
@@ -345,24 +522,34 @@ def validate_source_coverage(
             f'Projection coverage is inadequate: {shallow_projections}'
         )
 
-    top_n = min(requirements.market_top_n, len(frame))
-    market = frame.sort_values(
-        frame.get('market_rank_ppr', pd.Series(index=frame.index, dtype=float)).name
-        if 'market_rank_ppr' in frame
-        else 'projected_points',
-        na_position='last',
-    ).head(top_n)
-    market_fraction = pd.to_numeric(market['adp'], errors='coerce').notna().mean()
-    if market_fraction < requirements.minimum_market_fraction:
+    if not valid_projection.all():
         raise SemanticInputError(
-            'ADP coverage is inadequate: '
-            f'{market_fraction:.1%} < {requirements.minimum_market_fraction:.1%}'
+            'Projection points must be finite for every current player'
         )
 
-    reference_time = as_of or pd.Timestamp.now(tz='UTC')
-    market_dates = pd.to_datetime(market['adp_updated_at'], errors='coerce', utc=True)
+    validated_adp(frame)
+    top_n = min(requirements.market_top_n, len(frame))
+    # The retained coverage-report fields are necessarily complete after the
+    # all-player check, including the configured top-market subset.
+    market_fraction = 1.0
+    reference_time = (
+        pd.to_datetime(as_of, utc=True)
+        if as_of is not None
+        else pd.Timestamp.now(tz='UTC')
+    )
+    if pd.isna(reference_time):
+        raise SemanticInputError('ADP validation requires a valid reference timestamp')
+    market_dates = frame['adp_updated_at'].map(
+        lambda date: (
+            pd.to_datetime(date, errors='coerce', utc=True)
+            if isinstance(date, (str, datetime, np.datetime64))
+            else pd.NaT
+        )
+    )
     if market_dates.isna().any():
-        raise SemanticInputError('ADP provenance timestamps are missing')
+        raise SemanticInputError('ADP provenance timestamps are missing or invalid')
+    if market_dates.gt(reference_time).any():
+        raise SemanticInputError('ADP provenance timestamps are in the future')
     oldest_age = reference_time - market_dates.min()
     if oldest_age > pd.Timedelta(days=requirements.max_market_age_days):
         raise SemanticInputError(
