@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import re
 import shlex
+import shutil
 from pathlib import Path
 
 import ffbayes.cli as cli
@@ -15,6 +18,7 @@ CURRENT_DOCS = [
     DOCS_DIR / 'METRIC_REFERENCE.md',
     DOCS_DIR / 'OUTPUT_EXAMPLES.md',
     DOCS_DIR / 'DASHBOARD_FRONTEND_ARCHITECTURE.md',
+    DOCS_DIR / 'EVALUATION_BASELINES.md',
 ]
 
 
@@ -22,7 +26,7 @@ def _read(path: Path) -> str:
     return path.read_text(encoding='utf-8')
 
 
-def _bash_commands(path: Path) -> list[str]:
+def _bash_commands(path: Path, prefix: str = 'ffbayes ') -> list[str]:
     commands: list[str] = []
     in_bash = False
     active = ''
@@ -44,7 +48,7 @@ def _bash_commands(path: Path) -> list[str]:
             elif active:
                 commands.append(active)
                 active = ''
-    return [command for command in commands if command.startswith('ffbayes ')]
+    return [command for command in commands if command.startswith(prefix)]
 
 
 def test_docs_index_links_current_guides() -> None:
@@ -76,8 +80,8 @@ def test_current_docs_document_one_operator_command_and_generic_profiles() -> No
     assert combined.count('ffbayes dashboard --year 2026') >= 3
     assert 'example_2026.json' in combined
     assert '*.local.json' in combined
-    assert "Bill's Underbit" not in combined
-    assert 'Camarda-Klein Family' not in combined
+    # Guard against personal league names without publishing them in the tests.
+    assert not re.search(r"\b[A-Z][a-z]+(?:['’]s [A-Z][a-z]+|-[A-Z][a-z]+ (?:Family|draft|league))\b", combined)
     assert 'runtime/runs/dashboard_2026' in combined
     assert 'loopback' in combined.lower()
     assert 'nflverse' in combined
@@ -150,5 +154,46 @@ def test_current_docs_do_not_contain_private_workflow_or_stale_trust_language() 
     assert 'public GitHub' not in combined
     assert 'unpushed worktree' not in combined
     assert 'Trust boundary:' not in combined
-    assert "Bill's Underbit" not in combined
-    assert 'Camarda-Klein Family' not in combined
+
+
+def test_profile_commands_use_the_copy_from_setup() -> None:
+    guide = DOCS_DIR / 'DASHBOARD_OPERATOR_GUIDE.md'
+    for path in (REPO_ROOT / 'README.md', guide):
+        profiles = []
+        for command in _bash_commands(path):
+            args = shlex.split(command)
+            if '--profile' in args:
+                profiles.append(args[args.index('--profile') + 1])
+        assert profiles and set(profiles) == {'config/leagues/my-league.local.json'}, path
+    assert 'config/leagues/my-league.local.json' in _read(guide).partition('## First-time setup')[2]
+
+
+def test_documentation_uses_portable_paths() -> None:
+    for path in DOCS_DIR.rglob('*.md'):
+        assert not re.search(r'(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s]+', _read(path)), path
+
+
+def test_baseline_example_runs_inside_the_project(tmp_path, monkeypatch) -> None:
+    from ffbayes.evaluation.baselines import main
+
+    root = tmp_path / 'project'
+    (root / 'examples').mkdir(parents=True)
+    sample = Path('examples/evaluation_synthetic.json')
+    shutil.copyfile(REPO_ROOT / sample, root / sample)
+    monkeypatch.chdir(root)
+    commands = _bash_commands(
+        DOCS_DIR / 'EVALUATION_BASELINES.md', 'PYTHONPATH=src python -m ffbayes.evaluation.baselines '
+    )
+    assert len(commands) == 2
+    (synthetic,) = (shlex.split(cmd) for cmd in commands if '--synthetic' in cmd)
+    assert main(synthetic[synthetic.index('--input'):]) == 0
+    assert not (tmp_path / 'runtime').exists()
+    report = json.loads((root / 'runtime/evaluation/synthetic.result.json').read_text())
+    assert report['manifest']['temporal_status'] == 'synthetic_unverified'
+    assert report['manifest']['metric_scope'] == 'projected_utility_only'
+    assert len(report['simulations']) == 5
+    for command in commands:
+        args = shlex.split(command)
+        for flag in ('--input', '--output'):
+            path = Path(args[args.index(flag) + 1])
+            assert path.resolve().is_relative_to(root)

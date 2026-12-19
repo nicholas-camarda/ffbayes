@@ -37,7 +37,7 @@
 - `next_snake_pick` accepts a clock at `total_draft_picks() + 1` and returns `None` when no future pick exists.
 
 - [ ] Write failing tests for initial pick 1, record advancement, Mine roster derivation, Taken availability, Queue invariance, correction without advancement, Undo, manual sync, final-pick bounds, and snake round boundaries including consecutive picks.
-- [ ] Run `PYTHONPATH=src /Users/ncamarda/mambaforge/envs/ffbayes/bin/python -m pytest tests/test_draft_2026_state.py tests/test_draft_2026_engine.py -q`; confirm the new tests fail because the model does not exist.
+- [ ] Run `PYTHONPATH=src python -m pytest tests/test_draft_2026_state.py tests/test_draft_2026_engine.py -q`; confirm the new tests fail because the model does not exist.
 - [ ] Implement the smallest coherent state model and engine boundary changes.
 - [ ] Rerun the focused tests and confirm they pass.
 - [ ] Commit `feat: add canonical live draft state model`.
