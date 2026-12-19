@@ -39,14 +39,16 @@ bench, IR, and waiver settings. Local profile files are ignored by Git.
 
 ```bash
 cp config/leagues/example_2026.json config/leagues/my-league.local.json
-mkdir -p runtime/draft_inputs
-ffbayes dashboard --year 2026 --save-input-snapshot runtime/draft_inputs/my-draft.json
+ffbayes dashboard --year 2026 --record
 ```
 
+After closing the dashboard, use `ffbayes dashboard --year 2026 --resume` to reopen the same draft offline. For a wheel installation, add `--project-root` with an existing writable project directory and supply your own profile. See [installed setup and rollover](docs/DASHBOARD_OPERATOR_GUIDE.md#installed-setup-and-season-rollover).
+
 When local profiles are present, the command loads them automatically. You can
-also pass one or more profiles explicitly:
+also choose explicit profile and input files for a new draft.
 
 ```bash
+mkdir -p runtime/draft_inputs
 ffbayes dashboard --year 2026 \
   --profile config/leagues/my-league.local.json \
   --save-input-snapshot runtime/draft_inputs/my-draft.json
@@ -123,10 +125,11 @@ Required sources are public:
 - ESPN current-season fantasy player/projection/ADP feed
 - nflverse current-season roster release, accessed through `nflreadpy`
 
-Required fetches use cache mode `off`. Each run writes timestamped artifacts
-under `runtime/runs/dashboard_2026/`, including source manifests, coverage
-statistics, board payloads, and optional snapshots. Runtime artifacts are local
-and ignored by Git.
+Required fetches use cache mode `off`. Preview saves nothing. Record only
+permitted inputs. Keep `runtime/draft_inputs/` and `runtime/draft_state/`
+together with the profile and matching code. **Save private snapshot** writes
+a board, summary and verification files under `runtime/exports/dashboard_2026/`.
+Keep these local. See the [output map](docs/DATA_LINEAGE_AND_PATHS.md#paths).
 
 ## Development checks
 

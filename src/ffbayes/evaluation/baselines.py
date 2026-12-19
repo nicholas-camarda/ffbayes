@@ -35,6 +35,7 @@ from ffbayes.draft_2026.sources import (
 )
 from ffbayes.evaluation import static_v1
 from ffbayes.evaluation.rolling import evaluation_manifest, validate_as_of_inputs
+from ffbayes.storage import publish
 
 BASELINE_EVALUATION_VERSION = 'fair-baselines-v1'
 
@@ -562,10 +563,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         opponent_policy=args.opponent_policy,
         synthetic=args.synthetic,
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True), encoding='utf-8'
-    )
+    try:
+        publish(args.output, json.dumps(result.to_dict(), indent=2, sort_keys=True), create_parents=True)
+    except OSError as exc:
+        print(json.dumps({'status': 'blocked', 'error': f'Choose a new writable output file: {args.output}. {exc}'}))
+        return 2
     print(
         json.dumps(
             {

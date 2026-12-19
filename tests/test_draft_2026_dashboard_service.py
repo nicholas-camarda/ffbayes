@@ -541,7 +541,8 @@ def test_main_classifies_incompatible_profile_scoring_as_local_configuration(
     )
     captured: dict[str, object] = {}
 
-    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda: ())
+    monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda *_: ())
     monkeypatch.setattr(
         dashboard_app, '_load_profiles', lambda _: ([_profile('bill', 2)], None)
     )
@@ -571,7 +572,8 @@ def test_main_blocks_profile_for_a_different_requested_season_before_fetch(
     captured: dict[str, object] = {}
     mismatched = replace(_profile('bill', 2), season=2025)
 
-    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda: ())
+    monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda *_: ())
     monkeypatch.setattr(dashboard_app, '_load_profiles', lambda _: ([mismatched], None))
 
     def fail_fetch(_: int) -> FreshInputs:
@@ -619,7 +621,8 @@ def test_main_serves_blocked_status_when_profile_loading_reports_duplicates(
     captured: dict[str, object] = {}
     profile = _profile('duplicate', 2)
 
-    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda: ())
+    monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(dashboard_app, 'default_profile_paths', lambda *_: ())
     monkeypatch.setattr(
         dashboard_app,
         '_load_profiles',
@@ -785,7 +788,14 @@ def test_last_turn_missing_slot_and_completed_draft_are_distinct(service):
     waiting = service.handle_board({**request, 'current_pick': final})
     assert waiting['decision_table'][0]['recommendation'] == 'no_later_pick'
     assert waiting['analytics']['recommendation']['primary'] is None
+    active = service.write_snapshot(request)
+    assert f'Current pick {final} | Slot {slot}' in (active.with_suffix('') / 'summary.txt').read_text()
     complete = service.handle_action({**request, 'action': _record(first)})
+    export = service.write_snapshot(request)
+    summary = (export.with_suffix('') / 'summary.txt').read_text()
+    assert f'Draft complete | Slot {slot}' in summary
+    assert 'Current pick' not in summary
+    assert json.loads(export.read_text())['current_pick'] == final + 1
     assert complete['current_pick'] == final + 1
     assert complete['analytics']['recommendation']['primary'] is None
     assert complete['decision_table'][0]['recommendation'] in ('draft_complete', 'taken')
@@ -1093,3 +1103,15 @@ def test_reopen_cannot_mutate_or_export_a_draft(service):
             operation({**request, 'reopen': True, **extra})
     assert path.read_bytes() == saved
     assert not (service.run_root / 'snapshots').exists()
+
+
+def test_incomplete_export_does_not_publish_board(service, monkeypatch):
+    def interrupt(path, text):
+        raise OSError('interrupted supporting file')
+
+    monkeypatch.setattr(dashboard_app, 'publish', interrupt)
+    with pytest.raises(OSError, match='interrupted supporting file'):
+        service.write_snapshot({'profile_id': 'bill'})
+    snapshots = service.run_root / 'snapshots'
+    assert not list(snapshots.glob('*.json'))
+    assert not list(snapshots.glob('*.tmp'))

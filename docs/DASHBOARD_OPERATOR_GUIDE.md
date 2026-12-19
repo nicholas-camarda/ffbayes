@@ -12,8 +12,8 @@ ffbayes dashboard --year 2026
 
 The command opens a read-only preview using the public 2026 inputs. You can
 inspect the board and switch leagues without writing any files. To record a draft,
-explicitly save a local copy of the permitted source inputs. Choose a new file
-in an existing local directory.
+use `--record` only if permitted to retain the inputs. Alternatively choose
+a new file in an existing local directory with the explicit option below.
 
 ```bash
 mkdir -p runtime/draft_inputs
@@ -40,6 +40,47 @@ replay.
 
 The `.local.json` suffix is ignored by Git, so private league names and rules
 are not part of the public repository.
+
+## Installed setup and season rollover
+
+A wheel needs an existing writable project directory and your own league
+configuration. Put the configured profile at
+`config/leagues/my-league.local.json` inside that directory. Run these from
+the directory, one session at a time. Omit the last flag for a read-only preview.
+
+```bash
+ffbayes dashboard --year 2026 --project-root . --profile config/leagues/my-league.local.json --record
+ffbayes dashboard --year 2026 --project-root . --profile config/leagues/my-league.local.json --resume
+```
+
+From elsewhere use absolute paths. Relative command-line paths use the working
+directory. Without an explicit root, source installs use the main checkout for
+configuration and runtime, including when launched from a linked checkout.
+A wheel identifies the installed Python source by digest. A checkout verifies
+the running package against its own Git commit. Preserve the original version
+and installation type for replay.
+
+Use the same profile IDs and files on restart. The automatic input filename
+depends on the season and sorted set of profile IDs. Each league gets an
+initial checkpoint even before pick one. Automatic recovery checks the
+original input bytes and the full profile set against each checkpoint and
+the saved recommendation digest. Even a whitespace change blocks replay.
+A separate recording for a subset cannot complete an interrupted setup.
+Use `--input-snapshot` with the original file and code for older explicit
+saves that lack automatic recording metadata. If recording stops midway, close all
+sessions and back up the input file and all matching checkpoints. Restore the
+complete set before resuming. If no complete set exists, inspect the preserved
+files and move the incomplete set aside before recording again. Never substitute
+a newer input file. Restore owner-only permissions on private files (600)
+and directories (700) if needed.
+
+For 2027, keep the original profile, create a separate profile with season
+2027, verify its league rules and select it explicitly with `--profile`.
+Use `--year 2027` for preview, recording and resume. The same source and
+coverage checks apply. Synthetic tests exercise the season contract. Live
+availability depends on both providers. A mixed-season profile list blocks
+startup. Use a separate project directory for a second independent draft
+with the same season and league IDs.
 
 ## Draft-day workflow
 
@@ -143,12 +184,16 @@ older source snapshot requires the explicit offline command.
 
 ## Run artifacts
 
-**Save private snapshot** writes under
-`runtime/runs/dashboard_2026/<timestamp>/snapshots/`. The file includes
-league settings, draft state, board results, coverage, source manifests and
-digests. Keep it local. The input snapshot lives at the path supplied on the
-command line and contains source data and manifests. Keep any sharing to
-synthetic examples.
+**Save private snapshot** reports the exact board JSON under
+`runtime/exports/dashboard_2026/<run>/snapshots/` for 2026. Open
+`summary.txt` in the directory beside it with the same base name. The
+summary shows the current pick during the draft and **Draft complete** after
+the final pick. The JSON keeps the numeric clock for replay. The directory
+also contains coverage diagnostics, the provenance manifest and
+replay evidence. Only exports with the final board JSON are complete.
+Earlier exports under `runtime/runs/dashboard_2026/` stay in place.
+Keep source packages separately for offline recovery. Share only synthetic
+examples.
 
 New checkpoints use `runtime/draft_state/draft-<season>-<profile ID digest>.json`.
 The digest distinguishes IDs that differ only in case or punctuation. Existing

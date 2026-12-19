@@ -130,6 +130,12 @@ def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
         assert replay['provenance']['inputs_sha256'] == committed['provenance']['inputs_sha256']
 
     check_replay(offline())
+    # Existing explicit v2 saves can predate the optional byte hash.
+    legacy = json.loads(saved)
+    del legacy['snapshot_sha256']
+    checkpoint.write_text(json.dumps(legacy))
+    check_replay(offline())
+    checkpoint.write_bytes(saved)
     with monkeypatch.context() as other_revision:
         other_revision.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'different')
         with pytest.raises(dashboard_app.DashboardBlockedError, match='original code revision'):
@@ -222,3 +228,212 @@ def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
     assert 'already exists' in launch('--fresh', '--save-input-snapshot', str(new_package)).status_payload()['error']
     assert new_package.read_bytes() == second_bytes
     assert package.read_bytes() == package_bytes
+
+
+def install_synthetic_sources(year, patch):
+    """Use the original capture time for both synthetic season contracts."""
+    raw, _, roster = _synthetic_sources()
+    for row in raw['players']:
+        row['stats'][0]['seasonId'] = year
+    roster['season'] = year
+    source = {**_espn_manifest(raw), 'season': year, 'url': pipeline.ESPN_PLAYER_URL.format(season=year)}
+    roster_manifest = {
+        **fixture_manifest(roster=True, rows=len(roster)),
+        'season': year, 'url': pipeline._roster_url(year),
+        'sha256': hashlib.sha256(pipeline._roster_csv(roster).encode()).hexdigest(),
+    }
+    patch.setattr(pipeline, 'fetch_espn_player_payload', lambda _: (raw, source))
+    patch.setattr(pipeline, '_load_fresh_roster', lambda _: roster)
+    patch.setattr(pipeline, '_roster_manifest', lambda *_: roster_manifest)
+
+
+def test_record_rollover_and_fail_closed_resume(tmp_path, monkeypatch, capsys):
+    services = []
+    monkeypatch.setattr(socket.socket, 'connect', lambda *_: pytest.fail('network'))
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *a, **kw: 'same-revision')
+    monkeypatch.setattr(dashboard_app, 'serve_dashboard', lambda service, **kw: services.append(service) or 0)
+    profile = tmp_path / 'profile.json'
+    runtime = tmp_path / 'runtime'
+    request = {'profile_id': 'league'}
+
+    def launch(year, mode):
+        return cli.main(['dashboard', '--project-root', str(tmp_path), '--profile', str(profile),
+                         '--year', str(year), mode, '--no-browser'])
+
+    def fetch(year):
+        with pytest.MonkeyPatch.context() as patch:
+            install_synthetic_sources(year, patch)
+            return pipeline.load_fresh_inputs(year)
+
+    inputs = {}
+    for year in (2026, 2027):
+        profile.write_text(json.dumps({**_profile('league', 2).to_dict(), 'season': year}))
+        monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', fetch)
+        assert launch(year, '--record') == 0
+        live = services[-1]
+        assert live.status_payload()['season'] == year
+        assert f'{year} Draft War Room' in dashboard_app._dashboard_html(year)
+        before = live.handle_action({**request, 'action': _record(1000)})
+        package, = (runtime / 'draft_inputs' / str(year)).glob('*.json')
+        inputs[year] = package.read_bytes()
+        assert package.stat().st_mode & 0o777 == 0o600
+        assert package.parent.stat().st_mode & 0o777 == 0o700
+        monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+        assert launch(year, '--record') == 2
+        assert launch(year, '--resume') == 0
+        restored = services[-1]
+        replay = restored.handle_board(request)
+        assert replay['input_mode'] == 'offline'
+        for field in ('decision_table', 'runtime_state', 'next_pick'):
+            assert replay[field] == before[field]
+        snapshot = restored.write_snapshot(request)
+        evidence = snapshot.with_suffix('')
+        assert runtime / 'exports' / f'dashboard_{year}' in snapshot.parents
+        assert 'QB 1 (1000)' in (evidence / 'summary.txt').read_text()
+        assert json.loads((evidence / 'manifest.json').read_text()) == json.loads(snapshot.read_text())['provenance']
+        assert json.loads((evidence / 'diagnostics.json').read_text()) == replay['coverage_report']
+        assert json.loads((evidence / 'replay.json').read_text())['state'] == replay['runtime_state']
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in evidence.iterdir())
+
+    checkpoint = live._checkpoint_path(live.profiles['league'])
+    saved = checkpoint.read_bytes()
+    package.write_bytes(inputs[2027] + b'\n')
+    with pytest.raises(dashboard_app.DashboardConflictError, match='original input snapshot'):
+        restored.handle_action({**request, 'action': _record(1001)})
+    assert launch(2027, '--resume') == 2
+    assert checkpoint.read_bytes() == saved
+    package.write_bytes(inputs[2026])
+    assert launch(2027, '--resume') == 2
+    package.unlink()
+    (package.parent / 'latest.json').write_bytes(inputs[2027])
+    assert launch(2027, '--resume') == 2
+    assert str(package) in capsys.readouterr().out
+    package.write_bytes(inputs[2027])
+    package.chmod(0o600)
+    alias = checkpoint.parent / '2027-league.json'
+    alias.write_bytes(saved)
+    assert launch(2027, '--resume') == 2
+    assert 'Multiple checkpoints' in capsys.readouterr().out
+    alias.unlink()
+    checkpoint.unlink()
+    assert launch(2027, '--resume') == 2
+    assert not checkpoint.exists()
+    assert len(services) == 4
+    assert next((runtime / 'draft_inputs/2026').glob('*.json')).read_bytes() == inputs[2026]
+
+
+def test_missing_config_and_linked_storage_stop_before_fetch(tmp_path, monkeypatch):
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *a, **kw: 'fixture')
+    args = ['dashboard', '--project-root', str(tmp_path), '--year', '2026', '--record']
+    assert cli.main(args) == 2
+    assert not (tmp_path / 'runtime').exists()
+    profile = tmp_path / 'profile.json'
+    profile.write_text(json.dumps(_profile('league', 2).to_dict()))
+    other = tmp_path / 'elsewhere'
+    other.mkdir()
+    (tmp_path / 'runtime').symlink_to(other, target_is_directory=True)
+    assert cli.main([*args, '--profile', str(profile)]) == 2
+    assert not list(other.iterdir())
+
+
+def test_code_identity_and_storage_root_are_independent(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    root = pipeline.PROJECT_ROOT
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    common = subprocess.check_output(
+        ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root, text=True
+    ).strip()
+    monkeypatch.setenv('GIT_DIR', str(tmp_path / 'unrelated'))
+    assert pipeline.project_directory(None, root) == Path(common).parent
+    assert pipeline.project_directory(tmp_path, root) == tmp_path.resolve()
+    assert pipeline._git_revision(tmp_path, require_clean=True) == head
+    copy = tmp_path / 'src/ffbayes'
+    shutil.copytree(pipeline.PACKAGE, copy)
+    monkeypatch.setattr(pipeline, 'PACKAGE', copy)
+    source = copy / 'draft_2026/engine.py'
+    source.write_bytes(source.read_bytes() + b'\n# synthetic local edit\n')
+    with pytest.raises(pipeline.OutputProvenanceError, match='restore'):
+        pipeline._git_revision(tmp_path, require_clean=True)
+    assert pipeline._git_revision(tmp_path).startswith('sha256:')
+
+
+@pytest.fixture
+def automatic_draft(tmp_path, monkeypatch):
+    install_synthetic_sources(2026, monkeypatch)
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *a, **kw: 'same-revision')
+    services = []
+    monkeypatch.setattr(dashboard_app, 'serve_dashboard', lambda service, **kw: services.append(service) or 0)
+
+    def launch(mode, *ids):
+        args = ['dashboard', '--year', '2026', '--project-root', str(tmp_path), mode]
+        for key in ids:
+            profile = tmp_path / f'{key}.json'
+            profile.write_text(json.dumps(_profile(key, 2).to_dict()))
+            args.extend(['--profile', str(profile)])
+        return cli.main(args)
+
+    return launch, services
+
+
+@pytest.mark.parametrize('change', ['removed', 'recomputed'])
+def test_automatic_recovery_requires_bound_bytes(automatic_draft, tmp_path, change, monkeypatch):
+    launch, services = automatic_draft
+    assert launch('--record', 'one') == 0
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    package, = (tmp_path / 'runtime/draft_inputs/2026').glob('*.json')
+    checkpoint, = (tmp_path / 'runtime/draft_state').glob('*.json')
+    original = package.read_bytes()
+    saved = checkpoint.read_bytes()
+    package.write_bytes(original + b'\n')
+    edited = json.loads(saved)
+    if change == 'removed':
+        del edited['snapshot_sha256']
+    else:
+        edited['snapshot_sha256'] = hashlib.sha256(package.read_bytes()).hexdigest()
+    checkpoint.write_text(json.dumps(edited))
+    assert launch('--resume', 'one') == 2
+    assert len(services) == 1
+    package.write_bytes(original)
+    checkpoint.write_bytes(saved)
+    assert launch('--resume', 'one') == 0
+
+
+def test_interrupted_profile_set_cannot_adopt_overlapping_recording(automatic_draft, tmp_path, monkeypatch):
+    launch, services = automatic_draft
+    write = dashboard_app.DashboardService._write_checkpoint
+
+    def interrupted(self, profile, *args, **kwargs):
+        if profile.profile_id == 'two':
+            raise OSError('interrupted setup')
+        write(self, profile, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_app.DashboardService, '_write_checkpoint', interrupted)
+        assert launch('--record', 'one', 'two') == 2
+    assert not services
+    checkpoint, = (tmp_path / 'runtime/draft_state').glob('*.json')
+    saved = checkpoint.read_bytes()
+    assert launch('--resume', 'one', 'two') == 2
+    assert launch('--record', 'two', 'one') == 2
+    assert launch('--record', 'two') == 0
+    services[-1].handle_action({'profile_id': 'two', 'action': _record(1000)})
+    assert launch('--resume', 'one', 'two') == 2
+    assert checkpoint.read_bytes() == saved
+    assert launch('--resume', 'two') == 0
+    assert services[-1].handle_board({'profile_id': 'two'})['current_pick'] == 2
+
+
+def test_recorded_set_order_and_repeated_launch(automatic_draft, tmp_path, monkeypatch):
+    launch, services = automatic_draft
+    assert launch('--record', 'one', 'two') == 0
+    services[-1].handle_action({'profile_id': 'one', 'action': _record(1000)})
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    files = {file: file.read_bytes() for file in (tmp_path / 'runtime').rglob('*.json')}
+    assert launch('--record', 'two', 'one') == 2
+    assert launch('--resume', 'two', 'one') == 0
+    assert services[-1].handle_board({'profile_id': 'one'})['current_pick'] == 2
+    assert services[-1].handle_board({'profile_id': 'two'})['current_pick'] == 1
+    assert {file: file.read_bytes() for file in (tmp_path / 'runtime').rglob('*.json')} == files

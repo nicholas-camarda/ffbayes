@@ -22,7 +22,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name='dashboard',
         module='ffbayes.draft_2026.dashboard_app',
-        help_text='Start the local 2026 draft dashboard.',
+        help_text='Start the local draft dashboard.',
     ),
     CommandSpec(
         name='check-league',
