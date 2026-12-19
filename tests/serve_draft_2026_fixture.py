@@ -29,16 +29,17 @@ inputs = FreshInputs(
     players=players,
     coverage=fixture_coverage(players),
 )
-checkpoints = Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-'))
+shared = os.environ.get('FFBAYES_FIXTURE_SHARED')
+checkpoints = Path(shared) if shared else Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-'))
 preview = os.environ.get('FFBAYES_FIXTURE_PREVIEW') == '1'
-if not preview:
+if not preview and not shared:
     (checkpoints / _checkpoint_filename(_profile('recovery', 1))).write_text('{bad', encoding='utf-8')
 service = DashboardService(
     inputs,
     [
-        replace(_profile('bill', 2), league_name='Practice league'),
-        replace(_profile('family', 1), league_name='Second league'),
-        replace(_profile('recovery', 1), league_name='Draft recovery'),
+        replace(_profile('bill', 2), league_name='Twin <draft>' if shared else 'Practice league'),
+        replace(_profile('family', 1), league_name='Twin <draft>' if shared else 'Second league'),
+        replace(_profile('recovery', 1), league_name='family · Twin <draft>' if shared else 'Draft recovery'),
     ],
     project_root=Path.cwd(),
     run_root=Path.cwd() / 'runtime' / 'runs' / 'browser-fixture',

@@ -381,7 +381,41 @@ def test_checkpoint_detects_another_live_session_before_overwrite(service) -> No
                 },
             }
         )
-    assert second.handle_board({'profile_id': 'bill'})['current_pick'] == 1
+    with pytest.raises(DashboardPersistenceError, match='another dashboard session'):
+        second.handle_board({'profile_id': 'bill'})
+
+
+@pytest.mark.parametrize('change', ['created', 'replaced', 'missing', 'interrupted'])
+def test_stale_board_and_export_require_verified_recovery(service, change):
+    request = {'profile_id': 'bill'}
+    if change != 'created':
+        service.handle_board({**request, 'draft_slot': 2})
+    other = _restart(service)
+    before = other.handle_board(request)
+    player = before['analytics']['recommendation']['primary']['espn_id']
+    saved = service.handle_action({**request, 'action': _record(player)})
+    path = service._checkpoint_path(service.profiles['bill'])
+    original = path.read_bytes()
+    if change == 'missing':
+        path.unlink()
+    elif change == 'interrupted':
+        path.write_bytes(b'{')
+    for operation in (other.write_snapshot, other.handle_board):
+        with pytest.raises(DashboardPersistenceError, match='another dashboard session'):
+            operation(request)
+    assert not (other.run_root / 'snapshots').exists()
+    if change in ('missing', 'interrupted'):
+        with pytest.raises(DashboardPersistenceError):
+            other.handle_board({**request, 'reopen': True})
+        assert other._persistence_payload('bill') == before['persistence']
+        assert not path.exists() if change == 'missing' else path.read_bytes() == b'{'
+        path.write_bytes(original)
+    reopened = other.handle_board({**request, 'reopen': True})
+    assert reopened['runtime_state'] == saved['runtime_state']
+    assert reopened['analytics']['recommendation'] == saved['analytics']['recommendation']
+    assert reopened['analytics']['recommendation']['primary']['espn_id'] != player
+    assert path.read_bytes() == original
+    assert other.handle_board(request)['current_pick'] == 2
 
 
 def test_failed_checkpoint_save_does_not_commit_state(service, monkeypatch) -> None:
@@ -1010,8 +1044,11 @@ def test_racing_first_saves_commit_only_one_history(service):
     request = {'profile_id': 'bill'}
     other = _restart(service)
 
+    revisions = {session: session.handle_board(request)['persistence']['revision']
+                 for session in (service, other)}
+
     def save(session, player):
-        revision = session.handle_board(request)['persistence']['revision']
+        revision = revisions[session]
         try:
             session.handle_action({**request, 'revision': revision, 'action': _record(player)})
         except DashboardPersistenceError as exc:
@@ -1024,3 +1061,35 @@ def test_racing_first_saves_commit_only_one_history(service):
     assert results.count(None) == 1
     winner = [player for player in results if player is not None]
     assert _restart(service).handle_board(request)['runtime_state']['taken_ids'] == winner
+
+
+def test_export_rechecks_saved_revision_before_publication(service, monkeypatch):
+    request = {'profile_id': 'bill'}
+    other = _restart(service)
+    dump = json.dump
+
+    def change_during_export(*args, **kwargs):
+        dump(*args, **kwargs)
+        other.handle_action({**request, 'action': _record(1000)})
+
+    monkeypatch.setattr(json, 'dump', change_during_export)
+    with pytest.raises(DashboardPersistenceError, match='another dashboard session'):
+        service.write_snapshot(request)
+    assert not list((service.run_root / 'snapshots').iterdir())
+    assert other.handle_board(request)['current_pick'] == 2
+
+
+def test_reopen_cannot_mutate_or_export_a_draft(service):
+    request = {'profile_id': 'bill'}
+    service.handle_board({**request, 'draft_slot': 2})
+    path = service._checkpoint_path(service.profiles['bill'])
+    saved = path.read_bytes()
+    for operation, extra in (
+        (service.handle_board, {'current_pick': 7}),
+        (service.handle_action, {'action': _record(1000)}),
+        (service.write_snapshot, {}),
+    ):
+        with pytest.raises(DashboardRequestError, match='read-only board'):
+            operation({**request, 'reopen': True, **extra})
+    assert path.read_bytes() == saved
+    assert not (service.run_root / 'snapshots').exists()

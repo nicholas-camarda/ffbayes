@@ -105,6 +105,18 @@ original copy and rerun the command. After an interrupted save, reload the
 last committed state, check the latest recorded pick, then retry any change
 that the dashboard did not save.
 
+If another dashboard changes the save, the next board request, action or
+export hides stale advice. Stop editing in the other dashboard. Choose
+**Reload saved draft** and check the clock and latest pick before retrying
+anything. A browser refresh alone can still show the conflict. If the save
+is missing or damaged, preserve any remaining files and restore a verified
+copy before retrying. The dashboard does not poll while idle.
+
+When league names match, the selector and **Start new draft** confirmation
+show the profile ID before the name. If labels still match, the dashboard
+numbers every option in list order and shows the same number in settings
+and confirmation. Check the profile ID before archiving.
+
 To fetch new inputs while a checkpoint exists, start with `--fresh` and
 `--save-input-snapshot` pointing to a new file. Then confirm **Start new
 draft** to archive the existing checkpoint and begin on the new inputs.

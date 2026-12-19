@@ -55,6 +55,10 @@ class DashboardPersistenceError(DashboardRequestError):
     """Raised when a draft checkpoint cannot be safely saved or restored."""
 
 
+class DashboardConflictError(DashboardPersistenceError):
+    """The displayed draft no longer matches its saved revision."""
+
+
 CHECKPOINT_SCHEMA_VERSION = 'draft_2026_checkpoint_v2'
 
 
@@ -315,17 +319,18 @@ class DashboardService:
                 )
         return state
 
-    def _load_checkpoint(self, profile: LeagueProfile) -> DraftState | None:
+    def _load_checkpoint(self, profile: LeagueProfile, *, reopen: bool = False) -> DraftState | None:
         try:
             path = _resolve_checkpoint_path(self.checkpoint_root, profile)
-            self._checkpoint_paths[profile.profile_id] = path
+            if not reopen:
+                self._checkpoint_paths[profile.profile_id] = path
         except OSError as exc:
             raise DashboardPersistenceError('Could not locate saved draft files') from exc
         legacy = path.name.casefold() != _checkpoint_filename(profile)
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
-            if legacy or path.is_symlink():
+            if reopen or legacy or path.is_symlink():
                 raise DashboardPersistenceError('Checkpoint disappeared. Restore the file and restart.')
             self._checkpoint_baselines[profile.profile_id] = None
             return None
@@ -335,7 +340,7 @@ class DashboardService:
         try:
             value = json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if not legacy:
+            if not legacy and not reopen:
                 self._checkpoint_baselines[profile.profile_id] = digest
             raise DashboardPersistenceError(
                 f'Checkpoint {path.name} is unreadable. Move it aside after backing it up, then restart. {exc}'
@@ -354,7 +359,8 @@ class DashboardService:
             )
         # Reset can archive corrupt content after its location or recorded identity
         # establishes ownership. The baseline also detects a later repair.
-        self._checkpoint_baselines[profile.profile_id] = digest
+        if not reopen:
+            self._checkpoint_baselines[profile.profile_id] = digest
         if value.get('schema_version') != CHECKPOINT_SCHEMA_VERSION:
             raise DashboardPersistenceError(
                 f'Checkpoint {path.name} has unsupported schema version for source-bound replay'
@@ -382,6 +388,10 @@ class DashboardService:
             raise DashboardPersistenceError(f'Checkpoint replay failed: {exc}') from exc
         if value.get('recommendation_sha256') != _recommendation_digest(payload):
             raise DashboardPersistenceError('Checkpoint replay disagrees with the saved recommendation')
+        if reopen:
+            # Never adopt a missing, foreign or partially written save on retry.
+            self._checkpoint_paths[profile.profile_id] = path
+            self._checkpoint_baselines[profile.profile_id] = digest
         return state
 
     def _check_saved_revision(self, profile: LeagueProfile) -> None:
@@ -394,14 +404,16 @@ class DashboardService:
             actual = hashlib.sha256(path.read_bytes()).hexdigest()
         except FileNotFoundError:
             actual = None
+        except DashboardPersistenceError as exc:
+            raise DashboardConflictError(str(exc)) from exc
         except OSError as exc:
-            raise DashboardPersistenceError(f'Could not verify checkpoint {path.name}. {exc}') from exc
+            raise DashboardConflictError(f'Could not verify checkpoint {path.name}. {exc}') from exc
         if profile.profile_id not in self._checkpoint_baselines or (
             actual != self._checkpoint_baselines[profile.profile_id]
         ):
-            raise DashboardPersistenceError(
+            raise DashboardConflictError(
                 f'Checkpoint for {profile.league_name} changed in another dashboard session. '
-                'Restart the dashboard before continuing.'
+                'Reload the saved draft. If missing, restore the verified file first.'
             )
 
     def _persistence_payload(self, profile_id: str) -> dict[str, Any]:
@@ -465,6 +477,8 @@ class DashboardService:
                 finally:
                     if os.path.exists(temporary_name):
                         os.unlink(temporary_name)
+        except DashboardConflictError:
+            raise
         except (OSError, ValueError) as exc:
             raise DashboardPersistenceError(
                 f'Could not save draft state for {profile.league_name}: {exc}'
@@ -553,11 +567,13 @@ class DashboardService:
                 'Client-owned draft arrays are not accepted; use /api/action'
             )
         if 'revision' in request and request['revision'] != self._persistence_payload(profile_id)['revision']:
-            raise DashboardRequestError('The draft changed in another tab. Reload before retrying.')
+            raise DashboardConflictError('The draft changed in another tab. Reload before retrying.')
         if profile_id in self._checkpoint_errors and (
             not allow_checkpoint_error or profile_id not in self._checkpoint_baselines
         ):
             raise DashboardBlockedError(self._checkpoint_errors[profile_id])
+        if request.get('reopen') is not True:
+            self._check_saved_revision(self.profiles[profile_id])
         state = self._state[profile_id]
         if 'draft_slot' in request:
             raw_slot = request.get('draft_slot')
@@ -649,7 +665,21 @@ class DashboardService:
             writes = 'draft_slot' in request or 'current_pick' in request
             if writes:
                 self._require_draft_writes()
-            profile, state = self._request_profile(request)
+            reopening = request.get('reopen') is True
+            profile, state = self._request_profile(request, allow_checkpoint_error=reopening)
+            if 'reopen' in request:
+                if not reopening or writes:
+                    raise DashboardRequestError('Reopen requires a read-only board request')
+                key = profile.profile_id
+                restored = self._load_checkpoint(self.profiles[key], reopen=True)
+                assert restored is not None
+                self._checkpoint_errors.pop(key, None)
+                state = restored
+                self._state[key] = state
+                profile = replace(profile, draft_slot=state.draft_slot)
+                self._persistence_status[key] = {
+                    'status': 'recovered', 'message': 'Recovered saved draft state',
+                }
             if 'current_pick' in request:
                 state = self._sync_clock(profile, state, request['current_pick'])
             payload = self._render(profile, state)
@@ -657,11 +687,15 @@ class DashboardService:
                 self._write_checkpoint(profile, state, payload)
                 payload['persistence'] = self._persistence_payload(profile.profile_id)
                 self._state[profile.profile_id] = state
+            else:
+                self._check_saved_revision(profile)
             return payload
 
     def handle_action(self, request: Mapping[str, Any]) -> dict[str, Any]:
         with self._state_lock:
             self._require_draft_writes()
+            if 'reopen' in request:
+                raise DashboardRequestError('Reopen requires a read-only board request')
             action = request.get('action')
             reset_requested = (
                 isinstance(action, Mapping)
@@ -712,10 +746,10 @@ class DashboardService:
     def write_snapshot(self, request: Mapping[str, Any]) -> Path:
         with self._state_lock:
             self._require_draft_writes()
-            profile, _ = self._request_profile(request)
-            self._check_saved_revision(profile)
+            if 'reopen' in request:
+                raise DashboardRequestError('Reopen requires a read-only board request')
             payload = self.handle_board(request)
-            payload.pop('persistence')
+            revision = payload.pop('persistence')['revision']
         snapshot_dir = self.run_root / 'snapshots'
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
@@ -729,7 +763,15 @@ class DashboardService:
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write('\n')
-            os.replace(temporary_name, destination)
+            # Keep competing saves out between the final check and publication.
+            with self._state_lock:
+                key = payload['league_profile']['profile_id']
+                self.checkpoint_root.mkdir(parents=True, exist_ok=True)
+                lock_path = self._checkpoint_lock_path(self.profiles[key])
+                with lock_path.open('a+', encoding='utf-8') as lock_handle:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH)
+                    self._request_profile({'profile_id': key, 'revision': revision})
+                    os.replace(temporary_name, destination)
         finally:
             if os.path.exists(temporary_name):
                 os.unlink(temporary_name)
@@ -929,6 +971,7 @@ summary:hover{color:#fff}
     <button id="undo">Undo last pick</button>
   </div>
   <p id="status" role="status" class="toolbar-note"></p>
+  <button id="reopen" aria-describedby="status" hidden>Reload saved draft</button>
 </div>
 
 <div class="decision-strip">
@@ -991,11 +1034,23 @@ summary:hover{color:#fff}
 let leagues=[];let currentPayload=null;let pending=false;let clockDirty=false;let canSaveDraft=false;const $=id=>document.getElementById(id);const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);const esc=v=>String(v==null?'—':v);
 function showBlocked(message){$('blocked').classList.remove('hidden');$('ready').classList.add('hidden');$('blocked').textContent='Dashboard blocked: '+message;}
 function selectedLeague(){return leagues.find(x=>x.profile_id===$('league').value);}
+function labelLeagues(){
+  const identified=league=>league.profile_id+' · '+league.league_name;
+  for(const league of leagues){
+    const shared=leagues.some(other=>other!==league && other.league_name===league.league_name);
+    league.label=shared?identified(league):league.league_name;
+  }
+  // Names and IDs can both contain the separator. Compare complete visible labels.
+  const labels=leagues.map(league=>league.label.trim().replace(/\s+/g,' ').normalize());
+  if(new Set(labels).size!==leagues.length){
+    leagues.forEach((league,index)=>{league.label=(index+1)+'. '+identified(league);});
+  }
+}
 function rememberedLeague(){try{return localStorage.getItem('ffbayes-profile')}catch(_){return null;}}
 function rememberLeague(profileId){try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
-function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.league_name+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
+function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.label+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
 function requestClock(){return{profile_id:$('league').value,draft_slot:$('draft-slot').value===''?null:Number($('draft-slot').value),current_pick:Number($('current-pick').value||1)};}
-async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw new Error(data.error||'Request failed');return data;}
+async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error||'Request failed'),{conflict:response.status===409});return data;}
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
 function item(row,extra){const node=document.createElement('div');node.className='list-item';node.textContent=row.name+' · '+row.position+' · score '+fmt(row.vor??row.contextual_score)+' · '+(extra||row.recommendation);return node;}
 function metric(label,value){const node=document.createElement('div');node.className='health-metric';const strong=document.createElement('strong');strong.textContent=value;const text=document.createElement('span');text.textContent=label;node.append(strong,text);return node;}
@@ -1220,7 +1275,7 @@ function showLeagueState(){
   for(const id of ['draft-slot','current-pick','sync-clock','recalculate','undo','snapshot']){
     $(id).disabled=!canSaveDraft || !loaded;
   }
-  $('new-draft').disabled=!canSaveDraft || (!loaded && !selectedLeague().persistence.can_reset);
+  $('new-draft').disabled=!canSaveDraft || !$('reopen').hidden || (!loaded && !selectedLeague().persistence.can_reset);
 }
 async function submit(path, body){
   if(pending)return;
@@ -1255,6 +1310,7 @@ async function submit(path, body){
       $('status').className='toolbar-note';
       $('status').textContent='Snapshot written to '+result.path;
     }else{
+      $('reopen').hidden=true;
       currentPayload=result;
       clockDirty=false;
       if(picking || body.action?.type==='reset')clearSearch();
@@ -1270,6 +1326,10 @@ async function submit(path, body){
       setSettings(true);
     }
     if(picking)$('last-action').textContent=committedSummary;
+    if(error.conflict){
+      clearBoard();
+      $('reopen').hidden=false;
+    }
     if(!currentPayload)setSettingsOpen(true);
     notice(error.message);
   }finally{
@@ -1277,7 +1337,9 @@ async function submit(path, body){
     showLeagueState();
     $('ready').setAttribute('aria-busy','false');
     pending=false;
-    if(activeSearch || picking){
+    if(!$('reopen').hidden){
+      $('reopen').focus();
+    }else if(body.reopen || activeSearch || picking){
       $('player-search').focus({preventScroll:true});
     }else if(focusKey){
       const previous=$('board').querySelector('button[data-id="'+focusKey+'"][data-type="'+focusType+'"]');
@@ -1293,8 +1355,7 @@ function refresh(body=requestClock()){return submit('/api/board',body);}
 function perform(action){return submit('/api/action',{profile_id:$('league').value,action});}
 $('draft-slot').addEventListener('input',()=>{clockDirty=true;});
 $('current-pick').addEventListener('input',()=>{clockDirty=true;});
-function loadLeague(){
-  if(canSaveDraft)rememberLeague($('league').value);
+function clearBoard(){
   clockDirty=false;
   currentPayload=null;
   searchIndex=[];
@@ -1304,18 +1365,27 @@ function loadLeague(){
   $('board').replaceChildren();
   $('draft-slot').value='';
   $('current-pick').value='';
+  for(const id of ['fit-name','fit-value','wait-value','wait-label','recommendation','frontier','cliffs','comparative']){
+    $(id).replaceChildren();
+  }
+  showLeagueState();
+}
+function loadLeague(){
+  if(canSaveDraft)rememberLeague($('league').value);
+  $('reopen').hidden=true;
+  clearBoard();
   $('status').className='toolbar-note';
   $('status').textContent='Loading league…';
   setSettings();
-  showLeagueState();
   return refresh({profile_id:$('league').value});
 }
 $('league').addEventListener('change',loadLeague);
+$('reopen').addEventListener('click',()=>refresh({profile_id:$('league').value,reopen:true}));
 $('sync-clock').addEventListener('click',()=>refresh());
 $('recalculate').addEventListener('click',()=>refresh());
 $('undo').addEventListener('click',event=>{if(event.detail<=1)perform({type:'undo'});});
 $('new-draft').addEventListener('click',()=>{
-  if(window.confirm('Start a new draft for '+selectedLeague().league_name+'? The current saved state will be archived.')){
+  if(window.confirm('Start a new draft for '+selectedLeague().label+'? The current saved state will be archived.')){
     perform({type:'reset',confirm:true});
   }
 });
@@ -1326,7 +1396,7 @@ $('board').addEventListener('click',event=>{
   const type=button.dataset.type;
   perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
 });
-(async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.league_name;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
+(async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
 </script></body></html>"""
 
 
@@ -1374,6 +1444,8 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
                 else:
                     result = {'path': str(service.write_snapshot(request))}
                 self._send(200, result)
+            except DashboardConflictError as exc:
+                self._send(409, {'status': 'conflict', 'error': str(exc)})
             except (DashboardRequestError, DashboardBlockedError, OutputProvenanceError, ValueError) as exc:
                 self._send(400, {'status': 'blocked', 'error': str(exc)})
             except Exception as exc:  # pragma: no cover - final HTTP safety net
