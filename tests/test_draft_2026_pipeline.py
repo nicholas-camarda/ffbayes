@@ -571,6 +571,7 @@ def test_current_roster_fetch_disables_and_restores_nflreadpy_cache(
 
     assert isinstance(roster, pd.DataFrame)
     assert roster['season'].tolist() == [2026, 2026]
-    assert roster['espn_id'].tolist() == ['001', None]
+    assert roster['espn_id'].iloc[0] == '001'
+    assert pd.isna(roster['espn_id'].iloc[1])
     assert str(updates[0]) == 'CacheMode.OFF'
     assert updates[-1] == 'memory'

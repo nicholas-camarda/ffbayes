@@ -221,6 +221,11 @@ def test_weekly_bonus_configuration_changes_projection() -> None:
 
 def test_flex_and_league_size_change_replacement_and_vor() -> None:
     players = _players()
+    # Both WR tiers outscore every eligible RB and TE. Ten teams start
+    # 20 fixed WRs, then take 10 or 20 more through FLEX.
+    for rank, index in enumerate(players.index[players['position'].eq('WR')], start=1):
+        players.at[index, 'projection_stats'] = {'42': 2400 if rank <= 30 else 2000}
+
     one_flex = _profile()
     two_flex = _profile(
         roster_slots={**one_flex.roster_slots, 'FLEX': 2}, bench_slots=6
@@ -243,7 +248,17 @@ def test_flex_and_league_size_change_replacement_and_vor() -> None:
 
     assert replacement_two['starter_demand'] != replacement_one['starter_demand']
     assert replacement_twelve['levels'] != replacement_one['levels']
-    assert not board_two['scarcity'].equals(board_one['scarcity'])
+    # Only the starter window from WR30 to WR35 crosses the 240-to-200
+    # point drop. WR40 and both final roster boundaries are on the plateau.
+    for board, replacement, starters, drop in (
+        (board_one, replacement_one, 30, 40.0),
+        (board_two, replacement_two, 40, 0.0),
+    ):
+        assert replacement['starter_demand']['WR'] == starters
+        assert replacement['demand']['WR'] > 30
+        wr = board.loc[board['position'].eq('WR'), 'scarcity']
+        assert len(wr) == 100
+        assert set(wr) == {drop}
     assert not board_two['value_signal'].equals(board_one['value_signal'])
     assert not board_twelve['vor'].equals(board_one['vor'])
     assert sum(replacement_one['bench_allocation'].values()) == (
