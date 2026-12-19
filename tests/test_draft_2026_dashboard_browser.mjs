@@ -128,5 +128,27 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();
 
   if (consoleErrors.length) throw new Error(`Browser console errors: ${consoleErrors.join('; ')}`);
+  // A blocked league must never display or reset the previously visible board.
+  await page.locator('#league').selectOption('recovery');
+  await page.locator('#status').filter({hasText: 'unreadable'}).waitFor();
+  for (const panel of ['#recommendation-panel', '#roster-panel', '#board-panel', '#timing-frontier', '#freshness-panel', '#current-pick-hero']) {
+    if (await page.locator(panel).isVisible()) throw new Error('Previous league still visible in blocked state: '+panel);
+  }
+  if (await current.inputValue() !== '' || await page.locator('#draft-slot').inputValue() !== '') throw new Error('Previous league clock still visible');
+  if (await page.locator('#undo').isEnabled() || await page.locator('#snapshot').isEnabled()) throw new Error('Blocked draft accepts actions');
+  let confirmation;
+  page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.dismiss(); });
+  await page.locator('#new-draft').click();
+  if (!confirmation?.includes('recovery')) throw new Error('Reset prompt must identify the selected league');
+  await page.locator('#league').selectOption('family');
+  await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();
+  if (!await page.locator('#roster-panel').isVisible() || !await page.locator('#undo').isEnabled()) throw new Error('Healthy league did not recover');
+  await page.locator('#league').selectOption('recovery');
+  await page.locator('#status').filter({hasText: 'unreadable'}).waitFor();
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#new-draft').click();
+  await page.locator('#status').filter({hasText: 'prior state archived'}).waitFor();
+  if (await current.inputValue() !== '1' || !await page.locator('#board-panel').isVisible()) throw new Error('Confirmed reset did not reopen this league');
+
   console.log('2026 interactive dashboard browser smoke passed');
 });
