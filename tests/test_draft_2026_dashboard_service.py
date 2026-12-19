@@ -788,7 +788,14 @@ def test_last_turn_missing_slot_and_completed_draft_are_distinct(service):
     waiting = service.handle_board({**request, 'current_pick': final})
     assert waiting['decision_table'][0]['recommendation'] == 'no_later_pick'
     assert waiting['analytics']['recommendation']['primary'] is None
+    active = service.write_snapshot(request)
+    assert f'Current pick {final} | Slot {slot}' in (active.with_suffix('') / 'summary.txt').read_text()
     complete = service.handle_action({**request, 'action': _record(first)})
+    export = service.write_snapshot(request)
+    summary = (export.with_suffix('') / 'summary.txt').read_text()
+    assert f'Draft complete | Slot {slot}' in summary
+    assert 'Current pick' not in summary
+    assert json.loads(export.read_text())['current_pick'] == final + 1
     assert complete['current_pick'] == final + 1
     assert complete['analytics']['recommendation']['primary'] is None
     assert complete['decision_table'][0]['recommendation'] in ('draft_complete', 'taken')

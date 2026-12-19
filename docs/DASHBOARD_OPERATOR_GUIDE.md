@@ -62,7 +62,12 @@ and installation type for replay.
 
 Use the same profile IDs and files on restart. The automatic input filename
 depends on the season and sorted set of profile IDs. Each league gets an
-initial checkpoint even before pick one. If recording stops midway, close all
+initial checkpoint even before pick one. Automatic recovery checks the
+original input bytes and the full profile set against each checkpoint and
+the saved recommendation digest. Even a whitespace change blocks replay.
+A separate recording for a subset cannot complete an interrupted setup.
+Use `--input-snapshot` with the original file and code for older explicit
+saves that lack automatic recording metadata. If recording stops midway, close all
 sessions and back up the input file and all matching checkpoints. Restore the
 complete set before resuming. If no complete set exists, inspect the preserved
 files and move the incomplete set aside before recording again. Never substitute
@@ -182,7 +187,9 @@ older source snapshot requires the explicit offline command.
 **Save private snapshot** reports the exact board JSON under
 `runtime/exports/dashboard_2026/<run>/snapshots/` for 2026. Open
 `summary.txt` in the directory beside it with the same base name. The
-directory also contains coverage diagnostics, the provenance manifest and
+summary shows the current pick during the draft and **Draft complete** after
+the final pick. The JSON keeps the numeric clock for replay. The directory
+also contains coverage diagnostics, the provenance manifest and
 replay evidence. Only exports with the final board JSON are complete.
 Earlier exports under `runtime/runs/dashboard_2026/` stay in place.
 Keep source packages separately for offline recovery. Share only synthetic

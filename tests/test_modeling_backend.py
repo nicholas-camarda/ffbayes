@@ -527,9 +527,9 @@ def test_evaluation_never_replaces_evidence(tmp_path, case, monkeypatch):
     elif case == 'race':
         link = os.link
 
-        def competing_writer(temp, dest):
+        def competing_writer(temp, dest, **kwargs):
             target.write_text('winner')
-            link(temp, dest)
+            link(temp, dest, **kwargs)
 
         monkeypatch.setattr(os, 'link', competing_writer)
     else:
@@ -545,3 +545,51 @@ def test_evaluation_never_replaces_evidence(tmp_path, case, monkeypatch):
         assert target.read_text() == ('winner' if case == 'race' else 'previous')
     assert status != 0
     assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_evaluation_rejects_linked_parent_before_creation(tmp_path, nested):
+    source = tmp_path / 'input.json'
+    original = json.dumps({'profile': profile().to_dict(), 'players': players().to_dict(orient='records')})
+    source.write_text(original)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    linked = tmp_path / 'linked'
+    linked.symlink_to(outside, target_is_directory=True)
+    target = (linked / 'new' if nested else linked) / 'result.json'
+    status = main(['--input', str(source), '--output', str(target), '--synthetic', '--policy', 'adp'])
+    assert list(outside.iterdir()) == []
+    assert status == 2
+    assert source.read_text() == original
+
+
+def test_evaluation_parent_swap_and_system_temp_path(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    source = tmp_path / 'input.json'
+    source.write_text(json.dumps({'profile': profile().to_dict(), 'players': players().to_dict(orient='records')}))
+    root = tmp_path
+    if sys.platform == 'darwin' and tmp_path.parts[1:3] in [('private', 'tmp'), ('private', 'var')]:
+        root = Path('/') / tmp_path.relative_to('/private')
+    parent = root / 'outputs'
+    target = parent / 'new.json'
+    args = ['--input', str(source), '--output', str(target), '--synthetic', '--policy', 'adp']
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    original = tmp_path / 'original'
+    sync = os.fsync
+
+    def swap(fd):
+        sync(fd)
+        parent.rename(original)
+        parent.symlink_to(outside, target_is_directory=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fsync', swap)
+        assert main(args) == 2
+    assert list(original.iterdir()) == list(outside.iterdir()) == []
+    parent.unlink()
+    assert main(args) == 0
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert json.loads(target.read_text())['manifest']['temporal_status'] == 'synthetic_unverified'

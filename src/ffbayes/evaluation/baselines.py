@@ -564,8 +564,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         synthetic=args.synthetic,
     )
     try:
-        args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        publish(args.output, json.dumps(result.to_dict(), indent=2, sort_keys=True))
+        publish(args.output, json.dumps(result.to_dict(), indent=2, sort_keys=True), create_parents=True)
     except OSError as exc:
         print(json.dumps({'status': 'blocked', 'error': f'Choose a new writable output file: {args.output}. {exc}'}))
         return 2

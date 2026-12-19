@@ -48,7 +48,10 @@ The input file is JSON with this shape:
 ```
 
 Run these commands from the project root. Choose a new output filename.
-Publication requires a filesystem supporting hard links. An existing name,
+Use a real output directory. The command creates missing parents privately
+and refuses symbolic links in the directory path. Standard macOS temporary
+aliases (`/tmp` and `/var`) are supported. Publication requires hard links
+and directory-relative file operations. An existing name,
 including an alias of the input or a competing result, blocks publication.
 After interruption check for the final file before retrying. For a comparison using your own dated inputs,
 save the completed JSON as `runtime/evaluation/example.json` first.

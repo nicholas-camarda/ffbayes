@@ -99,9 +99,11 @@ def _open_lock(path: Path):
     return os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'r+')
 
 
-def _recommendation_digest(payload: Mapping[str, Any]) -> str:
+def _recommendation_digest(
+    payload: Mapping[str, Any], recording_id: str | None = None, snapshot_sha256: str | None = None,
+) -> str:
     provenance = payload['provenance']
-    return _sha256_json({
+    evidence = {
         'board': provenance['board_sha256'],
         'inputs': provenance['inputs_sha256'],
         'profile': provenance['profile_sha256'],
@@ -110,7 +112,11 @@ def _recommendation_digest(payload: Mapping[str, Any]) -> str:
         'recommendation': payload['analytics']['recommendation'],
         'next_pick': payload['next_pick'],
         'timing_status': payload['timing_status'],
-    })
+    }
+    if recording_id is not None:
+        # Explicit legacy checkpoints predate automatic recording and its byte binding.
+        evidence.update(recording_id=recording_id, snapshot_sha256=snapshot_sha256)
+    return _sha256_json(evidence)
 
 
 def _integer_list(value: object, field: str) -> list[int]:
@@ -178,6 +184,7 @@ class DashboardService:
         code_revision: str,
         season: int | None = None,
         snapshot_path: Path | None = None,
+        recording_id: str | None = None,
         offline: bool = False,
         can_save_draft: bool = True,
         checkpoint_root: Path | None = None,
@@ -207,6 +214,7 @@ class DashboardService:
                 f'duplicate profile_id values are not allowed: {duplicates}'
             )
         self.profiles = {profile.profile_id: profile for profile in profiles}
+        self._recordings: dict[str, str | None] = {key: recording_id for key in profile_ids}
         self.project_root = project_root
         self.run_root = run_root
         self.code_revision = code_revision
@@ -391,10 +399,16 @@ class DashboardService:
                 'Checkpoint requires its original source snapshot. '
                 'Restart with that file using --input-snapshot.'
             )
-        if 'snapshot_sha256' in value and (
-            not self.fresh_inputs or value['snapshot_sha256'] != self.fresh_inputs.snapshot_sha256
-        ):
-            raise DashboardPersistenceError('Checkpoint requires the exact original source snapshot file')
+        recording_id = value.get('recording_id')
+        if recording_id is not None and not isinstance(recording_id, str):
+            raise DashboardPersistenceError(f'Invalid recording identity at {path}')
+        expected = self._recordings[profile.profile_id]
+        if expected is not None and recording_id != expected:
+            raise DashboardPersistenceError(f'Checkpoint {path} requires the original recording and profile set')
+        snapshot_digest = self.fresh_inputs.snapshot_sha256 if self.fresh_inputs else None
+        if recording_id is not None or 'snapshot_sha256' in value:
+            if not snapshot_digest or value.get('snapshot_sha256') != snapshot_digest:
+                raise DashboardPersistenceError(f'Checkpoint {path} requires the exact original source snapshot file')
         if value.get('code_revision') != self.code_revision:
             raise DashboardPersistenceError('Checkpoint requires its original code revision')
         state = self._state_from_runtime(profile, runtime_state, self._known_ids())
@@ -404,8 +418,10 @@ class DashboardService:
             payload = self._render(replace(profile, draft_slot=state.draft_slot), state)
         except (OutputProvenanceError, SemanticInputError) as exc:
             raise DashboardPersistenceError(f'Checkpoint replay failed: {exc}') from exc
-        if value.get('recommendation_sha256') != _recommendation_digest(payload):
+        if value.get('recommendation_sha256') != _recommendation_digest(payload, recording_id, snapshot_digest):
             raise DashboardPersistenceError('Checkpoint replay disagrees with the saved recommendation')
+        # Preserve an automatic binding when its original file was opened explicitly.
+        self._recordings[profile.profile_id] = recording_id
         if reopen:
             # Never adopt a missing, foreign or partially written save on retry.
             self._checkpoint_paths[profile.profile_id] = path
@@ -471,6 +487,8 @@ class DashboardService:
                 self._check_saved_revision(profile)
                 now = datetime.now(timezone.utc)
                 runtime_state = self._runtime_state(state)
+                recording_id = self._recordings[profile.profile_id]
+                snapshot_digest = self.fresh_inputs.snapshot_sha256 if self.fresh_inputs else None
                 checkpoint = {
                     'schema_version': CHECKPOINT_SCHEMA_VERSION,
                     'season': profile.season,
@@ -479,12 +497,14 @@ class DashboardService:
                     'code_revision': self.code_revision,
                     'inputs_sha256': self._inputs_sha256,
                     'state_sha256': _sha256_json(runtime_state),
-                    'recommendation_sha256': _recommendation_digest(payload),
+                    'recommendation_sha256': _recommendation_digest(payload, recording_id, snapshot_digest),
                     'saved_at': now.isoformat(),
                     'runtime_state': runtime_state,
                 }
-                if self.fresh_inputs and self.fresh_inputs.snapshot_sha256:
-                    checkpoint['snapshot_sha256'] = self.fresh_inputs.snapshot_sha256
+                if recording_id is not None:
+                    checkpoint['recording_id'] = recording_id
+                if snapshot_digest:
+                    checkpoint['snapshot_sha256'] = snapshot_digest
                 raw = (json.dumps(checkpoint, indent=2, sort_keys=True) + '\n').encode('utf-8')
                 fd, temporary_name = tempfile.mkstemp(
                     dir=self.checkpoint_root, prefix=f'.{path.name}.', suffix='.tmp'
@@ -807,7 +827,10 @@ class DashboardService:
                     # Publish the board last. Only a complete export has this JSON file.
                     supporting = destination.with_suffix('')
                     supporting.mkdir(mode=0o700)
-                    _export_evidence(supporting, payload)
+                    _export_evidence(
+                        supporting, payload, self._recordings[key],
+                        self.fresh_inputs.snapshot_sha256 if self.fresh_inputs else None,
+                    )
                     os.link(temporary_name, destination)
         finally:
             if os.path.exists(temporary_name):
@@ -815,13 +838,16 @@ class DashboardService:
         return destination
 
 
-def _export_evidence(directory: Path, payload: Mapping[str, Any]) -> None:
+def _export_evidence(
+    directory: Path, payload: Mapping[str, Any], recording_id: str | None, snapshot_digest: str | None,
+) -> None:
     state = payload['runtime_state']
     players = {row['espn_id']: row for row in payload['decision_table']}
+    clock = 'Draft complete' if payload['timing_status'] == 'draft_complete' else f"Current pick {payload['current_pick']}"
     lines = [
         f"{payload['league_profile']['league_name']} — {payload['season']} draft",
         f"Generated {payload['generated_at']} ({payload['input_mode']})",
-        f"Current pick {payload['current_pick']} | Slot {state['draft_slot'] or 'unset'}",
+        f"{clock} | Slot {state['draft_slot'] or 'unset'}",
         f"My roster ({len(state['your_ids'])})",
     ]
     for player_id in state['your_ids']:
@@ -836,7 +862,8 @@ def _export_evidence(directory: Path, payload: Mapping[str, Any]) -> None:
         ('diagnostics', payload['coverage_report']),
         ('manifest', payload['provenance']),
         ('replay', {'state': state, 'inputs_sha256': payload['provenance']['inputs_sha256'],
-                    'recommendation_sha256': _recommendation_digest(payload)}),
+                    'recording_id': recording_id, 'snapshot_sha256': snapshot_digest,
+                    'recommendation_sha256': _recommendation_digest(payload, recording_id, snapshot_digest)}),
     ):
         publish(directory / f'{name}.json', json.dumps(data, indent=2, sort_keys=True) + '\n')
 
@@ -1779,6 +1806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         project_root=root,
         season=args.year,
         snapshot_path=args.input_snapshot or args.save_input_snapshot,
+        recording_id=identity if automatic else None,
         run_root=run_root,
         code_revision=revision,
         offline=args.input_snapshot is not None,

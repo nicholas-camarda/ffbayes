@@ -130,6 +130,12 @@ def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
         assert replay['provenance']['inputs_sha256'] == committed['provenance']['inputs_sha256']
 
     check_replay(offline())
+    # Existing explicit v2 saves can predate the optional byte hash.
+    legacy = json.loads(saved)
+    del legacy['snapshot_sha256']
+    checkpoint.write_text(json.dumps(legacy))
+    check_replay(offline())
+    checkpoint.write_bytes(saved)
     with monkeypatch.context() as other_revision:
         other_revision.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'different')
         with pytest.raises(dashboard_app.DashboardBlockedError, match='original code revision'):
@@ -352,3 +358,82 @@ def test_code_identity_and_storage_root_are_independent(tmp_path, monkeypatch):
     with pytest.raises(pipeline.OutputProvenanceError, match='restore'):
         pipeline._git_revision(tmp_path, require_clean=True)
     assert pipeline._git_revision(tmp_path).startswith('sha256:')
+
+
+@pytest.fixture
+def automatic_draft(tmp_path, monkeypatch):
+    install_synthetic_sources(2026, monkeypatch)
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *a, **kw: 'same-revision')
+    services = []
+    monkeypatch.setattr(dashboard_app, 'serve_dashboard', lambda service, **kw: services.append(service) or 0)
+
+    def launch(mode, *ids):
+        args = ['dashboard', '--year', '2026', '--project-root', str(tmp_path), mode]
+        for key in ids:
+            profile = tmp_path / f'{key}.json'
+            profile.write_text(json.dumps(_profile(key, 2).to_dict()))
+            args.extend(['--profile', str(profile)])
+        return cli.main(args)
+
+    return launch, services
+
+
+@pytest.mark.parametrize('change', ['removed', 'recomputed'])
+def test_automatic_recovery_requires_bound_bytes(automatic_draft, tmp_path, change, monkeypatch):
+    launch, services = automatic_draft
+    assert launch('--record', 'one') == 0
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    package, = (tmp_path / 'runtime/draft_inputs/2026').glob('*.json')
+    checkpoint, = (tmp_path / 'runtime/draft_state').glob('*.json')
+    original = package.read_bytes()
+    saved = checkpoint.read_bytes()
+    package.write_bytes(original + b'\n')
+    edited = json.loads(saved)
+    if change == 'removed':
+        del edited['snapshot_sha256']
+    else:
+        edited['snapshot_sha256'] = hashlib.sha256(package.read_bytes()).hexdigest()
+    checkpoint.write_text(json.dumps(edited))
+    assert launch('--resume', 'one') == 2
+    assert len(services) == 1
+    package.write_bytes(original)
+    checkpoint.write_bytes(saved)
+    assert launch('--resume', 'one') == 0
+
+
+def test_interrupted_profile_set_cannot_adopt_overlapping_recording(automatic_draft, tmp_path, monkeypatch):
+    launch, services = automatic_draft
+    write = dashboard_app.DashboardService._write_checkpoint
+
+    def interrupted(self, profile, *args, **kwargs):
+        if profile.profile_id == 'two':
+            raise OSError('interrupted setup')
+        write(self, profile, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_app.DashboardService, '_write_checkpoint', interrupted)
+        assert launch('--record', 'one', 'two') == 2
+    assert not services
+    checkpoint, = (tmp_path / 'runtime/draft_state').glob('*.json')
+    saved = checkpoint.read_bytes()
+    assert launch('--resume', 'one', 'two') == 2
+    assert launch('--record', 'two', 'one') == 2
+    assert launch('--record', 'two') == 0
+    services[-1].handle_action({'profile_id': 'two', 'action': _record(1000)})
+    assert launch('--resume', 'one', 'two') == 2
+    assert checkpoint.read_bytes() == saved
+    assert launch('--resume', 'two') == 0
+    assert services[-1].handle_board({'profile_id': 'two'})['current_pick'] == 2
+
+
+def test_recorded_set_order_and_repeated_launch(automatic_draft, tmp_path, monkeypatch):
+    launch, services = automatic_draft
+    assert launch('--record', 'one', 'two') == 0
+    services[-1].handle_action({'profile_id': 'one', 'action': _record(1000)})
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    files = {file: file.read_bytes() for file in (tmp_path / 'runtime').rglob('*.json')}
+    assert launch('--record', 'two', 'one') == 2
+    assert launch('--resume', 'two', 'one') == 0
+    assert services[-1].handle_board({'profile_id': 'one'})['current_pick'] == 2
+    assert services[-1].handle_board({'profile_id': 'two'})['current_pick'] == 1
+    assert {file: file.read_bytes() for file in (tmp_path / 'runtime').rglob('*.json')} == files
