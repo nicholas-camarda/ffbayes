@@ -158,3 +158,42 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
 
   console.log('2026 interactive dashboard browser smoke passed');
 });
+
+await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const base = `http://127.0.0.1:${port}`;
+  await page.goto(base);
+  await page.locator('#preview-note').filter({hasText: 'Read-only preview'}).waitFor();
+  await page.locator('#board tr').first().waitFor();
+  await page.locator('#settings-toggle').click();
+  for (const id of ['draft-slot', 'current-pick', 'sync-clock', 'recalculate', 'undo', 'snapshot', 'new-draft']) {
+    if (!(await page.locator('#' + id).isDisabled())) throw new Error('Preview write control enabled: ' + id);
+  }
+  if (await page.locator('#board button:enabled').count()) throw new Error('Preview player action enabled');
+  const requests = [];
+  page.on('request', request => requests.push(new URL(request.url()).pathname));
+  const search = page.locator('#player-search');
+  await search.fill('WR 1');
+  await search.press('Enter');
+  await search.press('Shift+Enter');
+  await page.locator('#league').selectOption('family');
+  await page.locator('#league-settings').filter({hasText: 'Second league'}).waitFor();
+  await page.locator('#board tr').first().waitFor();
+  if (await page.evaluate(() => localStorage.getItem('ffbayes-profile')) !== null) {
+    throw new Error('Preview stored the selected league');
+  }
+  if (requests.some(path => path === '/api/action' || path === '/api/snapshot')) throw new Error('Preview triggered a write request');
+  for (const [path, extra] of [
+    ['/api/board', {draft_slot: 1}],
+    ['/api/action', {action: {type: 'record', player_id: 1000, disposition: 'mine'}}],
+    ['/api/snapshot', {}],
+  ]) {
+    const response = await page.request.post(base + path, {
+      data: {profile_id: 'family', revision: 'new', ...extra},
+    });
+    if (response.status() !== 400 || !(await response.json()).error.includes('Read-only preview')) {
+      throw new Error('Preview API accepted a write attempt: ' + path);
+    }
+  }
+  console.log('2026 read-only dashboard preview passed');
+}, { FFBAYES_FIXTURE_PREVIEW: '1' });

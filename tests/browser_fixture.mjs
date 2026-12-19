@@ -5,7 +5,7 @@ import { delimiter, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright';
 
-export async function withFixture(script, run, timeoutMs = 10000) {
+export async function withFixture(script, run, timeoutMs = 10000, fixtureEnv = {}) {
   const python = process.env.PYTHON || 'python';
   const root = mkdtempSync(join(tmpdir(), 'ffbayes-browser-'));
   try {
@@ -13,6 +13,7 @@ export async function withFixture(script, run, timeoutMs = 10000) {
       cwd: root,
       env: {
         ...process.env,
+        ...fixtureEnv,
         TMPDIR: root,
         PYTHONPATH: [resolve('src'), resolve('tests')].join(delimiter),
       },
@@ -49,7 +50,7 @@ export async function withFixture(script, run, timeoutMs = 10000) {
   }
 }
 
-export function withDashboard(script, check) {
+export function withDashboard(script, check, fixtureEnv = {}) {
   return withFixture(script, async port => {
     const browser = await chromium.launch({ headless: true });
     try {
@@ -57,5 +58,5 @@ export function withDashboard(script, check) {
     } finally {
       await browser.close();
     }
-  });
+  }, undefined, fixtureEnv);
 }

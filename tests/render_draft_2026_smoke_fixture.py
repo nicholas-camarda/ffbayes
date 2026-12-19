@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
 from ffbayes.draft_2026.league import LeagueProfile
 from ffbayes.draft_2026.pipeline import build_dashboard_payload, render_dashboard_html
@@ -48,6 +49,9 @@ board = pd.DataFrame(
         'vor': [100.0],
         'scarcity': [5.0],
         'adp': [5.0],
+        'model_rank': [1.0],
+        'market_rank': [1.0],
+        'decision_score': [-1.0],
         'availability_next_pick': [0.1],
         'recommendation': ['draft_now'],
         'roster_status': ['available'],
@@ -64,17 +68,13 @@ board.attrs['runtime_state'] = {
     'your_ids': [],
     'queue_ids': [],
 }
-manifest = {
-    'season': 2026,
-    'sha256': 'fixture-digest',
-    'fetched_at': '2026-08-22T12:00:00Z',
-}
 payload = build_dashboard_payload(
     board,
     profile,
-    source_manifest=manifest,
-    roster_manifest={**manifest, 'sha256': 'roster-fixture-digest'},
-    coverage_report={'status': 'passed'},
+    source_manifest=fixture_manifest(rows=len(board)),
+    roster_manifest=fixture_manifest(roster=True, rows=len(board)),
+    coverage_report=fixture_coverage(board),
+    players_sha256='c' * 64,
     code_revision='browser-smoke-fixture',
 )
 print(render_dashboard_html(payload))

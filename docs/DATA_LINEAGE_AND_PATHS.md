@@ -9,9 +9,10 @@ league profile, runtime draft state, and generated snapshot.
 ffbayes dashboard --year 2026
 ```
 
-The command loads one fresh input snapshot for the run. Every configured local
-profile is valued against that same snapshot, while each profile keeps separate
-draft state in the service.
+The command previews one fresh set of inputs for the run. Use
+`--save-input-snapshot` to preserve permitted inputs for a draft or
+`--input-snapshot` to load the original source package offline. Every configured
+local profile uses the same package and maintains its own draft state.
 
 ## Source lineage
 
@@ -22,11 +23,13 @@ draft state in the service.
 | league rules | `config/leagues/example_2026.json` or an ignored `*.local.json` | team count, snake format, scoring, roster, FLEX, bench/IR, and waiver fields |
 | board calculation | `src/ffbayes/draft_2026/engine.py` | scoring, demand, replacement, VOR, scarcity, timing, and draft state |
 | browser response | local `/api/board` endpoint | validated payload with stable IDs and digests |
-| snapshot export | `runtime/runs/dashboard_2026/<timestamp>/snapshots/` | atomic export after provenance validation |
+| private board snapshot | `runtime/runs/dashboard_2026/<timestamp>/snapshots/` | atomic save after provenance validation |
+| local input snapshot | explicit path from `--save-input-snapshot` | ESPN JSON, nflverse roster CSV, both manifests and reconstructed input digest |
+| draft checkpoint | `runtime/draft_state/<season>-<profile_id>.json` | private ordered history, profile and code binding, input reference and recommendation digest |
 
-Required sources are fetched with cache mode `off`. The 2026 dashboard path
-does not read staged HTML, old runtime folders, ignored generated files, or
-historical seasons as a substitute for current inputs.
+Fresh sources are fetched with cache mode `off`. Offline replay uses the
+explicitly supplied source snapshot, including the source fetch time for
+the ADP age check.
 
 ## What is recorded
 
@@ -35,9 +38,13 @@ coverage statistics, source SHA-256 values, code revision, profile digest,
 runtime-state digest, and board digest. Runtime state includes draft slot,
 current overall pick, taken IDs, your IDs, and queue IDs.
 
-`validate_output_provenance` recomputes these relationships. A season mismatch,
-future timestamp, changed state, failed coverage report, missing stable ID, or
-digest mismatch rejects the payload.
+`validate_output_provenance` checks output consistency, including player and
+projection counts against the decision rows. Offline replay verifies the
+canonical ESPN JSON and roster CSV against their respective digests and
+row counts, then rebuilds the player pool and computes its digest and coverage.
+The ESPN transport digest describes the original HTTP response bytes. Replay
+verifies the canonical JSON digest. The checkpoint uses the two manifests and
+recomputed player and coverage evidence to verify the original input reference.
 
 ## Paths
 

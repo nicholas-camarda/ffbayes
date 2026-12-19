@@ -68,9 +68,10 @@ def test_docs_index_links_current_guides() -> None:
 def test_operator_guide_has_shared_conventions() -> None:
     text = _read(DOCS_DIR / 'DASHBOARD_OPERATOR_GUIDE.md')
     for marker in [
-        '## One command',
+        '## Preview and start a draft',
         '## First-time setup',
         '## Draft-day workflow',
+        '## Resume offline or start with updated inputs',
         '## What the board checks before it opens',
         'runtime/runs/dashboard_2026',
     ]:
@@ -157,6 +158,8 @@ def test_output_example_records_stable_ids_and_provenance() -> None:
         '"runtime_state"',
         '"state_sha256"',
         '"source_manifests"',
+        '"players_sha256"',
+        '"inputs_sha256"',
     ]:
         assert marker in text
 

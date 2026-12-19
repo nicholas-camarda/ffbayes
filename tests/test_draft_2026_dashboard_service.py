@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pandas as pd
 import pytest
+from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
 from ffbayes.draft_2026 import dashboard_app
 from ffbayes.draft_2026.dashboard_app import (
@@ -62,8 +63,8 @@ def _profile(profile_id: str, flex: int) -> LeagueProfile:
     )
 
 
-def _players() -> pd.DataFrame:
-    counts = {'QB': 30, 'RB': 80, 'WR': 100, 'TE': 40, 'DST': 20, 'K': 20}
+def _players(counts=None) -> pd.DataFrame:
+    counts = counts or {'QB': 30, 'RB': 80, 'WR': 100, 'TE': 40, 'DST': 20, 'K': 20}
     stat_ids = {
         'QB': {'3': 4000, '4': 30},
         'RB': {'24': 1000, '25': 10, '53': 40},
@@ -101,19 +102,11 @@ def service(tmp_path):
     players = _players()
     inputs = FreshInputs(
         payload={'players': []},
-        source_manifest={
-            'season': 2026,
-            'sha256': 'espn-fixture',
-            'fetched_at': '2026-08-23T00:00:00Z',
-        },
+        source_manifest=fixture_manifest(rows=len(players)),
         roster=pd.DataFrame(),
-        roster_manifest={
-            'season': 2026,
-            'sha256': 'roster-fixture',
-            'fetched_at': '2026-08-23T00:00:00Z',
-        },
+        roster_manifest=fixture_manifest(roster=True, rows=len(players)),
         players=players,
-        coverage={'status': 'passed', 'rows': len(players)},
+        coverage=fixture_coverage(players),
     )
     return DashboardService(
         inputs,
@@ -470,7 +463,7 @@ def test_first_run_distinguishes_populated_board_from_failed_fetch(
     def serve(board, **options):
         assert not options['open_browser']
         status = board.status_payload()
-        request = {'profile_id': 'demo', 'draft_slot': 1}
+        request = {'profile_id': 'demo'}
         if blocked:
             assert status['status'] == 'blocked'
             assert 'offline example' in status['error']
@@ -482,10 +475,13 @@ def test_first_run_distinguishes_populated_board_from_failed_fetch(
             assert payload['current_pick'] == 1
             assert payload['decision_table']
             validate_output_provenance(payload)
+            with pytest.raises(DashboardPersistenceError, match='--save-input-snapshot'):
+                board.handle_board({**request, 'draft_slot': 1})
         return 0
 
     monkeypatch.setattr(dashboard_app, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(dashboard_app, '_load_profiles', lambda _: ([_profile('demo', 2)], None))
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'fixture')
     monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', fetch)
     monkeypatch.setattr(dashboard_app, 'serve_dashboard', serve)
     assert dashboard_app.main(['--year', '2026', '--no-browser']) == 0
@@ -500,19 +496,11 @@ def test_main_classifies_incompatible_profile_scoring_as_local_configuration(
     ] * int(players['position'].eq('DST').sum())
     inputs = FreshInputs(
         payload={'players': []},
-        source_manifest={
-            'season': 2026,
-            'sha256': 'espn-fixture',
-            'fetched_at': '2026-08-23T00:00:00Z',
-        },
+        source_manifest=fixture_manifest(rows=len(players)),
         roster=pd.DataFrame(),
-        roster_manifest={
-            'season': 2026,
-            'sha256': 'roster-fixture',
-            'fetched_at': '2026-08-23T00:00:00Z',
-        },
+        roster_manifest=fixture_manifest(roster=True, rows=len(players)),
         players=players,
-        coverage={'status': 'passed', 'rows': len(players)},
+        coverage=fixture_coverage(players),
     )
     captured: dict[str, object] = {}
 
@@ -520,6 +508,7 @@ def test_main_classifies_incompatible_profile_scoring_as_local_configuration(
     monkeypatch.setattr(
         dashboard_app, '_load_profiles', lambda _: ([_profile('bill', 2)], None)
     )
+    monkeypatch.setattr(dashboard_app, '_git_revision', lambda *args, **kwargs: 'fixture')
     monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda _: inputs)
     monkeypatch.setattr(
         dashboard_app,
@@ -842,7 +831,48 @@ def test_board_exposes_team_codes_and_signed_defenses_for_search(service):
     players = service.fresh_inputs.players
     players['pro_team_id'] = 14
     players.loc[players['position'].eq('DST'), 'pro_team_id'] = 17
-    rows = service.handle_board({'profile_id': 'bill'})['decision_table']
+    rows = _restart(service).handle_board({'profile_id': 'bill'})['decision_table']
     assert len(rows) == len(players)
     assert all(row['team'] == 'NE' for row in rows if row['espn_id'] < 0)
     assert all(row['team'] == 'LAR' and row['team_aliases'] == ['LA'] for row in rows if row['espn_id'] > 0)
+
+
+def test_resume_rejects_changed_player_data_even_with_unchanged_manifests(service):
+    request = {'profile_id': 'bill'}
+    original = service.handle_action({**request, 'action': _record(1000)})
+    players = service.fresh_inputs.players.copy()
+    players.loc[players['name'].eq('WR 1'), 'adp'] = 999.0
+    restarted = DashboardService(
+        replace(service.fresh_inputs, players=players),
+        tuple(service.profiles.values()),
+        project_root=service.project_root,
+        run_root=service.run_root,
+        code_revision=service.code_revision,
+    )
+    assert original['runtime_state']['taken_ids'] == [1000]
+    with pytest.raises(DashboardBlockedError, match='source snapshot'):
+        restarted.handle_board(request)
+
+
+@pytest.mark.parametrize('fault', ['missing_manifests', 'changed_digest', 'coverage'])
+def test_output_validator_rejects_unbound_source_evidence(service, fault):
+    payload = service.handle_board({'profile_id': 'bill'})
+    if fault == 'missing_manifests':
+        del payload['provenance']['source_manifests']
+    elif fault == 'changed_digest':
+        payload['provenance']['source_manifests'][0]['sha256'] = '0' * 64
+    else:
+        payload['coverage_report']['rows'] += 1
+    with pytest.raises(dashboard_app.OutputProvenanceError):
+        validate_output_provenance(payload)
+
+
+def test_output_validator_checks_coverage_against_board_even_when_rehashed(service):
+    payload = service.handle_board({'profile_id': 'bill'})
+    provenance = payload['provenance']
+    payload['coverage_report']['projection_counts']['QB'] -= 1
+    provenance['inputs_sha256'] = dashboard_app._input_evidence(
+        provenance['source_manifests'], payload['coverage_report'], provenance['players_sha256']
+    )
+    with pytest.raises(dashboard_app.OutputProvenanceError, match='Coverage counts'):
+        validate_output_provenance(payload)
