@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FFBayes __SEASON__ Draft War Room</title>
+<style>
+{{base.css}}</style></head>
+<style>{{analysis.css}}</style>
+<style>{{market.css}}</style>
+<style>
+{{dashboard.css}}</style>
+<body><main>
+<section id="blocked" class="blocked hidden" role="alert"></section>
+<section id="ready" class="hidden">
+<div class="control-panel">
+  <header class="app-header">
+    <div class="wordmark"><h1>FF<span>Bayes</span></h1><span class="year">__SEASON__</span></div>
+    <select id="league" aria-label="League"></select>
+    <button id="settings-toggle" aria-controls="settings-panel" aria-expanded="false">League &amp; clock</button>
+  </header>
+  __DEMO_NOTICE__
+  <p id="preview-note" class="notice" hidden>Read-only preview. Restart with <code>--record</code>, <code>--save-input-snapshot</code> to record a draft.</p>
+  <div id="settings-panel" hidden>
+    <div class="controls">
+      <label>Draft slot<input id="draft-slot" type="number" inputmode="numeric" min="1"></label>
+      <label>Current overall pick<input id="current-pick" type="number" inputmode="numeric" min="1"></label>
+      <button id="sync-clock">Sync clock</button>
+      <button id="recalculate">Recalculate board</button>
+      <button id="snapshot">Save private snapshot</button>
+      <button id="new-draft">Start new draft</button>
+    </div>
+    <p id="league-settings" class="muted small"></p>
+  </div>
+  <div class="draft-strip">
+    <div class="clock-hero" hidden>
+      <strong id="current-pick-hero">Pick 1</strong>
+      <span id="next-pick-hero"></span>
+      <button id="set-slot" hidden>Set my slot</button>
+    </div>
+    <div id="last-action"></div>
+    <button id="undo">Undo last pick</button>
+  </div>
+  <p id="status" role="status" class="toolbar-note"></p>
+  <button id="reopen" aria-describedby="status" hidden>Reload saved draft</button>
+</div>
+
+<div class="decision-strip">
+  <section id="recommendation-panel">
+    <div class="fit">
+      <div class="recommendation-label">Best fit</div>
+      <h2 id="fit-name">Recommendation</h2>
+      <p id="fit-value"></p>
+    </div>
+    <div id="wait-panel">
+      <p class="eyebrow">If you wait</p>
+      <strong id="wait-value"></strong>
+      <span id="wait-label"></span>
+    </div>
+    <details id="alternatives"><summary>Why this pick &amp; alternatives</summary><div id="recommendation"></div></details>
+  </section>
+  <section id="roster-panel">
+    <div class="eyebrow">Open starter slots</div>
+    <div id="open-starters"></div>
+    <div class="lists">
+      <details id="roster-drawer"><summary id="roster-label">My roster</summary>
+        <p id="roster-counts" class="muted small"></p><div id="roster" class="list"></div>
+      </details>
+      <details id="queue-panel"><summary id="queue-label">Queue</summary><div id="queue" class="list"></div></details>
+    </div>
+  </section>
+</div>
+<section class="panel table-panel" id="board-panel" aria-label="Draft board">
+  <div class="board-search">
+    <div class="search-box">
+      <input type="search" id="player-search" autocomplete="off" autocapitalize="none" spellcheck="false"
+        placeholder="Player, team or position" aria-label="Find a player, team or position" aria-controls="board" aria-describedby="search-help">
+      <button id="clear-search" hidden>Clear</button>
+    </div>
+    <select id="player-filter" aria-label="Player list">
+      <option value="all">All players</option><option value="available">Available</option>
+      <option value="mine">Mine</option><option value="taken">Taken</option><option value="queued">Queue</option>
+    </select>
+  </div>
+  <div class="board-caption">
+    <span id="match-count" role="status"></span>
+    <span id="search-help">Press / to search. For one match, Enter marks Taken and Shift + Enter marks Mine.</span>
+  </div>
+  <a class="skip-results" href="#analysis-summary">Skip player rows to analysis</a>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Player results">
+    <table aria-label="Player ranking and pick actions">
+      <thead><tr><th>#</th><th>Player</th><th>Proj</th><th>VOR</th><th>ADP</th>
+        <th>At next pick</th><th>State</th><th>Mark pick</th></tr></thead>
+      <tbody id="board"></tbody>
+    </table>
+    <p id="no-matches" hidden>No players match. Try a shorter name or clear the filter.</p>
+  </div>
+</section>
+<details id="analysis"><summary id="analysis-summary">Timing, position depth, market comparison &amp; data health</summary>
+<section class="panel full-panel" id="timing-frontier"><div class="analysis-heading"><div><p class="eyebrow">Decision timing</p><h2>Timing frontier</h2><p class="muted small">Compare value, next-pick availability and projection gaps.</p></div><div class="legend"><span><i class="legend-dot vor"></i>VOR</span><span><i class="legend-dot survival"></i>Survival</span><span><i class="legend-dot regret"></i>Regret</span></div></div><div class="frontier-chart"><div class="frontier-header"><span>Player</span><span>Pick-now value</span><span>Next-pick survival</span><span>Projection gap</span></div><div id="frontier"></div></div></section>
+<section class="panel full-panel" id="positional-cliffs"><div class="analysis-heading"><div><p class="eyebrow">Roster construction</p><h2>Positional cliffs</h2><p class="muted small">Where the next player at a position costs the most value.</p></div></div><div id="cliffs" class="cliff-chart"></div></section>
+<section class="panel full-panel" id="comparative-explainer"><div class="analysis-heading"><div><p class="eyebrow">Market signal</p><h2>Market vs model</h2><p class="muted small">This is a confidence check, not a second recommendation.</p></div><div class="legend"><span><i class="legend-dot model"></i>Our model</span><span><i class="legend-dot market"></i>Draft market</span></div></div><div class="explain-callout"><strong>What is the gap?</strong><span>Blue is what this league’s scoring, roster rules, projections, and scarcity suggest. Green is where the public market is drafting the player. Close markers mean agreement; a wide gap means “investigate,” not “automatically override the recommendation.”</span></div><div class="market-guide"><div class="guide-card model"><span class="guide-kicker">Blue · our model</span><strong>League-aware math</strong><p>Converts projections using your scoring and accounts for replacement value, roster demand, and scarcity.</p></div><div class="guide-card market"><span class="guide-kicker">Green · draft market</span><strong>What other drafters do</strong><p>ADP is the average draft position from the current public market. It reflects consensus, news, and human judgment.</p></div><div class="guide-card action"><span class="guide-kicker">How to use it</span><strong>Use the gap as a question</strong><p>If the markers are close, ignore the panel. If they are far apart, keep the main recommendation unless you have a specific reason to change course.</p></div></div><div id="comparative-summary" class="comparative-summary"></div><div class="rank-axis"><span>1</span><span>Earlier</span><span>Later</span><span>50+</span></div><div id="comparative" class="comparative-chart"></div></section>
+<section class="panel full-panel" id="freshness-panel"><div class="panel-heading"><div><p class="eyebrow">Input status</p><h2>Data health</h2><p id="freshness" class="muted small health-summary"></p></div><span id="freshness-status" class="health-badge">Validated</span></div><div id="freshness-metrics" class="health-grid"></div><div id="source-list" class="source-list"></div><details id="provenance-details" class="provenance-details"><summary>View technical provenance</summary><pre id="provenance" class="muted small"></pre></details></section></details></section></main>
+<script>
+{{dashboard.js}}</script></body></html>

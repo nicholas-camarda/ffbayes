@@ -63,7 +63,8 @@ ffbayes dashboard --year 2026 --project-root . --profile config/leagues/my-leagu
 From elsewhere use absolute paths. Relative command-line paths use the working
 directory. Without an explicit root, source installs use the main checkout for
 configuration and runtime, including when launched from a linked checkout.
-A wheel identifies the installed Python source by digest. A checkout verifies
+A wheel identifies the installed Python source and live dashboard HTML, CSS and
+JavaScript by digest. A checkout verifies
 the running package against its own Git commit. Preserve the original version
 and installation type for replay.
 

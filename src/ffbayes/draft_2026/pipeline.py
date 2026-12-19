@@ -23,6 +23,7 @@ import pandas as pd
 import requests
 from nflreadpy.config import CacheMode, get_config, update_config
 
+from ffbayes.draft_2026.browser_assets import ASSETS
 from ffbayes.draft_2026.draft_state import DraftAction, DraftState
 from ffbayes.draft_2026.engine import build_draft_board, timing_status
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
@@ -704,10 +705,17 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
 <script id="draft-2026-payload" type="application/json">{embedded}</script></body></html>"""
 
 
-def _git_revision(project_root: Path, *, require_clean: bool = False) -> str:
+def _git_revision(
+    project_root: Path, *, require_clean: bool = False,
+    browser_assets: Mapping[str, bytes] | None = None,
+) -> str:
     # The caller's data root may belong to another checkout or no repository.
     files = {path.relative_to(PACKAGE).as_posix(): path.read_bytes()
              for path in sorted(PACKAGE.rglob('*.py'))}
+    # The live server renders the same bytes even if the installation changes mid-draft.
+    for name in ASSETS:
+        relative = f'draft_2026/browser/{name}'
+        files[relative] = (PACKAGE / relative).read_bytes() if browser_assets is None else browser_assets[name]
     if PACKAGE.parent.name == 'src' and (PROJECT_ROOT / '.git').exists():
         env = _git_environment()
 
@@ -718,7 +726,7 @@ def _git_revision(project_root: Path, *, require_clean: bool = False) -> str:
         tracked = {}
         for line in git('ls-tree', '-r', revision, '--', 'src/ffbayes').splitlines():
             metadata, name = line.split('\t', 1)
-            if name.endswith('.py'):
+            if name.endswith('.py') or name.startswith('src/ffbayes/draft_2026/browser/'):
                 tracked[name.removeprefix('src/ffbayes/')] = metadata.split()[2]
         if tracked == {name: hashlib.new('sha1' if len(revision) == 40 else 'sha256',
                         f'blob {len(data)}\0'.encode() + data).hexdigest()
