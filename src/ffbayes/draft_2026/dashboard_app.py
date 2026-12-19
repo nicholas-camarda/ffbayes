@@ -763,11 +763,15 @@ class DashboardService:
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write('\n')
+            # Keep competing saves out between the final check and publication.
             with self._state_lock:
-                self._request_profile({
-                    'profile_id': payload['league_profile']['profile_id'], 'revision': revision,
-                })
-                os.replace(temporary_name, destination)
+                key = payload['league_profile']['profile_id']
+                self.checkpoint_root.mkdir(parents=True, exist_ok=True)
+                lock_path = self._checkpoint_lock_path(self.profiles[key])
+                with lock_path.open('a+', encoding='utf-8') as lock_handle:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH)
+                    self._request_profile({'profile_id': key, 'revision': revision})
+                    os.replace(temporary_name, destination)
         finally:
             if os.path.exists(temporary_name):
                 os.unlink(temporary_name)

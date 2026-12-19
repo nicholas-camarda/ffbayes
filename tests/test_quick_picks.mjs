@@ -128,8 +128,14 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   }),{times:1});
   await page.locator('#board [data-owned=available]').last().locator('[data-action=mine]').click();
   await page.locator('#status').filter({hasText:'Stale draft revision'}).waitFor();
-  await atPick(4);
-  assert.equal(await page.locator('#last-action').textContent(),committed);
+  assert.equal(await page.locator('#last-action').textContent(),'');
+  assert.equal(await page.locator('#recommendation-panel').isVisible(),false);
   await inside(page.locator('#status'),390);
+  const reload = page.getByRole('button',{name:'Reload saved draft'});
+  await inside(reload,390);
+  await reload.press('Enter');
+  await atPick(4);
+  assert.equal(await page.locator('#last-action').textContent(),'Recovered · '+committed);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'player-search');
   assert.deepEqual(errors,[]);
 });
