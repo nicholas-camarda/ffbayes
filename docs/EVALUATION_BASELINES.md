@@ -47,12 +47,14 @@ The input file is JSON with this shape:
 }
 ```
 
-Run a reproducible focal-team comparison with:
+Run these commands from the project root. Use a new output filename if the
+example file already exists. For a comparison using your own dated inputs,
+save the completed JSON as `runtime/evaluation/example.json` first.
 
 ```bash
 PYTHONPATH=src python -m ffbayes.evaluation.baselines \
-  --input ../runtime/evaluation/example.json \
-  --output ../runtime/evaluation/example.result.json \
+  --input runtime/evaluation/example.json \
+  --output runtime/evaluation/example.result.json \
   --seed 7 --focal-team 3 --opponent-policy adp
 ```
 
@@ -64,13 +66,12 @@ As-of mode requires a cutoff, source manifests, and per-row `projection_as_of`
 and `adp_as_of`. This validates declared timestamps; it does not independently
 prove a provider's historical publication time or authenticate a source hash.
 
-For an explicitly synthetic mechanics check, run the included example from the
-source directory:
+To check the mechanics without historical data, run the included example.
 
 ```bash
 PYTHONPATH=src python -m ffbayes.evaluation.baselines \
   --input examples/evaluation_synthetic.json \
-  --output ../runtime/evaluation/synthetic.result.json --synthetic
+  --output runtime/evaluation/synthetic.result.json --synthetic
 ```
 
 Synthetic reports carry `synthetic_unverified` and cannot claim as-of provenance.

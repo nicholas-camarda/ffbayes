@@ -10,11 +10,11 @@ keeps their own league rules in an ignored local profile.
 ffbayes dashboard --year 2026
 ```
 
-For the Camarda-Klein draft, start only that profile explicitly:
+To load only the profile you copied during setup, run the following command.
 
 ```bash
 ffbayes dashboard --year 2026 \
-  --profile config/leagues/league_2_2026.local.json
+  --profile config/leagues/my-league.local.json
 ```
 
 The command fetches the public 2026 inputs, validates the player universe,
@@ -61,14 +61,11 @@ inputs validate. The page shows the recovery/save status. **Start new draft**
 requires confirmation and archives the previous checkpoint before creating a
 clean one.
 
-Before relying on the board, compare the selected profile with the fantasy
-platform's settings: scoring weights and turnover penalties, team count and
-snake order, starter/FLEX slots, bench, IR, and waiver rules. Update the local
-profile only from those confirmed settings. The checked-in Camarda-Klein
-profile currently has no offensive turnover penalties, so that item needs an
-explicit platform check. Review current injury and news reports separately;
-the public player feed used by this board does not provide an injury status
-signal.
+Before the draft, compare your local profile with the league settings on the
+platform. Check scoring weights, team count, snake order, starter and FLEX
+slots, bench, IR and waiver rules. The example has no offensive turnover
+penalties. Verify how your league scores interceptions and lost fumbles
+before using it. Check injuries and late news separately.
 
 Each profile has independent draft state. Changing the selected league does not
 carry over slot, pick, taken IDs, roster IDs, or queue IDs.
