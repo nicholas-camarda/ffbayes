@@ -110,8 +110,8 @@ To fetch new inputs while a checkpoint exists, start with `--fresh` and
 draft** to archive the existing checkpoint and begin on the new inputs.
 Keep the older input file and profile to replay the archived checkpoint.
 To recover an archived draft, close the dashboard, preserve the active
-checkpoint separately, and copy the archived file back to the usual
-season/profile filename. Checkpoints created before source-bound replay remain
+checkpoint separately, and restore the archived file under its original
+filename by removing the timestamp prefix. Checkpoints created before source-bound replay remain
 on disk. Their picks can be inspected locally in the saved JSON, and they
 require their original application version for historical operation.
 
@@ -138,9 +138,16 @@ digests. Keep it local. The input snapshot lives at the path supplied on the
 command line and contains source data and manifests. Keep any sharing to
 synthetic examples.
 
-The active draft checkpoint is stored separately under
-`runtime/draft_state/<season>-<profile_id>.json`; prior checkpoints archived by
-**Start new draft** are kept in `runtime/draft_state/archive/`.
+New checkpoints use `runtime/draft_state/draft-<season>-<profile ID digest>.json`.
+The digest distinguishes IDs that differ only in case or punctuation. Existing
+`<season>-<sanitized profile ID>.json` saves stay in place. **Start new draft**
+keeps the previous file in `runtime/draft_state/archive/`.
+
+If ownership is unclear or two files match, close the dashboard and back up
+the whole directory. Check the season and exact `profile_id` inside each save
+against the original profile. Move conflicting files outside the directory
+before reopening. If an older file is unreadable, preserve it separately and
+restore a verified copy. Reload open tabs after every dashboard restart.
 
 ## Related documentation
 

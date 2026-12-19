@@ -9,7 +9,11 @@ import pandas as pd
 from test_draft_2026_dashboard_service import _players, _profile
 from test_draft_2026_pipeline import fixture_coverage, fixture_manifest
 
-from ffbayes.draft_2026.dashboard_app import DashboardService, create_http_server
+from ffbayes.draft_2026.dashboard_app import (
+    DashboardService,
+    _checkpoint_filename,
+    create_http_server,
+)
 from ffbayes.draft_2026.pipeline import FreshInputs
 
 players = _players()
@@ -28,7 +32,7 @@ inputs = FreshInputs(
 checkpoints = Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-'))
 preview = os.environ.get('FFBAYES_FIXTURE_PREVIEW') == '1'
 if not preview:
-    (checkpoints / '2026-recovery.json').write_text('{bad', encoding='utf-8')
+    (checkpoints / _checkpoint_filename(_profile('recovery', 1))).write_text('{bad', encoding='utf-8')
 service = DashboardService(
     inputs,
     [

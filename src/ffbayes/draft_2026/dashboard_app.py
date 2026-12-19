@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from uuid import uuid4
 
 import pandas as pd
 import requests
@@ -58,7 +59,30 @@ CHECKPOINT_SCHEMA_VERSION = 'draft_2026_checkpoint_v2'
 
 
 def _checkpoint_filename(profile: LeagueProfile) -> str:
-    return f'{profile.season}-{_safe_filename(profile.profile_id)}.json'
+    identity = _sha256_json(profile.profile_id)
+    return f'draft-{profile.season}-{identity}.json'
+
+
+def _resolve_checkpoint_path(root: Path, profile: LeagueProfile) -> Path:
+    canonical = root / _checkpoint_filename(profile)
+    legacy_name = f'{profile.season}-{_safe_filename(profile.profile_id)}.json'
+    try:
+        names = {canonical.name.casefold(), legacy_name.casefold()}
+        matches = [path for path in root.iterdir() if path.name.casefold() in names]
+    except FileNotFoundError:
+        return canonical
+    if len(matches) > 1:
+        raise DashboardPersistenceError(
+            f'Multiple checkpoints match league {profile.profile_id}. Close the dashboard, '
+            'back up the files and move all but the verified save out of the draft directory.'
+        )
+    path = matches[0] if matches else canonical
+    if path.is_symlink():
+        raise DashboardPersistenceError(
+            f'Checkpoint {path.name} is a symbolic link. Back up its target and restore '
+            'a verified regular file before restarting.'
+        )
+    return path
 
 
 def _recommendation_digest(payload: Mapping[str, Any]) -> str:
@@ -173,10 +197,12 @@ class DashboardService:
         self.blocked_error = blocked_error
         self.blocked_details = dict(blocked_details or {})
         self._state_lock = threading.RLock()
+        self._session_nonce = uuid4().hex
         self.checkpoint_root = checkpoint_root or (
             self.project_root / 'runtime' / 'draft_state'
         )
         self._checkpoint_errors: dict[str, str] = {}
+        self._checkpoint_paths: dict[str, Path] = {}
         self._checkpoint_baselines: dict[str, str | None] = {}
         self._persistence_status: dict[str, dict[str, Any]] = {}
         self._state: dict[str, DraftState] = {
@@ -192,6 +218,7 @@ class DashboardService:
                     self._persistence_status[profile.profile_id] = {
                         'status': 'blocked',
                         'message': str(exc),
+                        'can_reset': profile.profile_id in self._checkpoint_baselines,
                     }
                 else:
                     if restored is None:
@@ -207,12 +234,12 @@ class DashboardService:
                         }
 
     def _checkpoint_path(self, profile: LeagueProfile) -> Path:
-        return self.checkpoint_root / _checkpoint_filename(profile)
+        return self._checkpoint_paths.get(
+            profile.profile_id, self.checkpoint_root / _checkpoint_filename(profile)
+        )
 
     def _checkpoint_lock_path(self, profile: LeagueProfile) -> Path:
-        return self.checkpoint_root / (
-            f'{profile.season}-{_safe_filename(profile.profile_id)}.lock'
-        )
+        return self._checkpoint_path(profile).with_suffix('.lock')
 
     @staticmethod
     def _state_from_runtime(
@@ -289,38 +316,51 @@ class DashboardService:
         return state
 
     def _load_checkpoint(self, profile: LeagueProfile) -> DraftState | None:
-        path = self._checkpoint_path(profile)
+        try:
+            path = _resolve_checkpoint_path(self.checkpoint_root, profile)
+            self._checkpoint_paths[profile.profile_id] = path
+        except OSError as exc:
+            raise DashboardPersistenceError('Could not locate saved draft files') from exc
+        legacy = path.name.casefold() != _checkpoint_filename(profile)
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
+            if legacy or path.is_symlink():
+                raise DashboardPersistenceError('Checkpoint disappeared. Restore the file and restart.')
             self._checkpoint_baselines[profile.profile_id] = None
             return None
         except OSError as exc:
             raise DashboardPersistenceError(f'Could not read checkpoint {path.name}. {exc}') from exc
-        # Remember even invalid bytes. A reset must never overwrite a later repair.
-        self._checkpoint_baselines[profile.profile_id] = hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
         try:
             value = json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if not legacy:
+                self._checkpoint_baselines[profile.profile_id] = digest
             raise DashboardPersistenceError(
-                f'Checkpoint {path.name} is unreadable. Move it aside and retry. {exc}'
+                f'Checkpoint {path.name} is unreadable. Move it aside after backing it up, then restart. {exc}'
             ) from exc
-        if not isinstance(value, Mapping):
-            raise DashboardPersistenceError(f'Checkpoint {path.name} must be a JSON object')
+        if not isinstance(value, Mapping) or (
+            value.get('season') != profile.season or value.get('profile_id') != profile.profile_id
+        ):
+            raise DashboardPersistenceError(
+                f'Checkpoint {path.name} does not match league {profile.profile_id}. '
+                'Back up the file and verify its season and profile ID before reopening.'
+            )
+        if 'profile_sha256' in value and value['profile_sha256'] != _sha256_json(profile.to_dict()):
+            raise DashboardPersistenceError(
+                f'Checkpoint {path.name} was created with different league settings. '
+                'Back up the file and reopen it with its original profile.'
+            )
+        # Reset can archive corrupt content after its location or recorded identity
+        # establishes ownership. The baseline also detects a later repair.
+        self._checkpoint_baselines[profile.profile_id] = digest
         if value.get('schema_version') != CHECKPOINT_SCHEMA_VERSION:
             raise DashboardPersistenceError(
                 f'Checkpoint {path.name} has unsupported schema version for source-bound replay'
             )
-        if value.get('season') != profile.season or value.get('profile_id') != profile.profile_id:
-            raise DashboardPersistenceError(
-                f'Checkpoint {path.name} does not match league {profile.profile_id}'
-            )
-        expected_digest = _sha256_json(self.profiles[profile.profile_id].to_dict())
-        if value.get('profile_sha256') != expected_digest:
-            raise DashboardPersistenceError(
-                f'Checkpoint {path.name} was created with different league settings; '
-                'verify the profile or archive the checkpoint'
-            )
+        if 'profile_sha256' not in value:
+            raise DashboardPersistenceError(f'Checkpoint {path.name} is missing its profile digest')
         runtime_state = value.get('runtime_state')
         if not isinstance(runtime_state, Mapping):
             raise DashboardPersistenceError(
@@ -347,6 +387,10 @@ class DashboardService:
     def _check_saved_revision(self, profile: LeagueProfile) -> None:
         path = self._checkpoint_path(profile)
         try:
+            if _resolve_checkpoint_path(self.checkpoint_root, profile) != path:
+                raise DashboardPersistenceError(
+                    'The checkpoint location changed. Restart the dashboard before continuing.'
+                )
             actual = hashlib.sha256(path.read_bytes()).hexdigest()
         except FileNotFoundError:
             actual = None
@@ -362,7 +406,11 @@ class DashboardService:
 
     def _persistence_payload(self, profile_id: str) -> dict[str, Any]:
         status = dict(self._persistence_status.get(profile_id) or {'status': 'new'})
-        status['revision'] = self._checkpoint_baselines.get(profile_id) or 'new'
+        status['revision'] = _sha256_json({
+            'session': self._session_nonce,
+            'profile': self.profiles[profile_id].to_dict(),
+            'checkpoint': self._checkpoint_baselines.get(profile_id),
+        })
         return status
 
     def _require_draft_writes(self) -> None:
@@ -500,14 +548,16 @@ class DashboardService:
         profile_id = request.get('profile_id')
         if not isinstance(profile_id, str) or profile_id not in self.profiles:
             raise DashboardRequestError('Unknown profile_id')
-        if profile_id in self._checkpoint_errors and not allow_checkpoint_error:
-            raise DashboardBlockedError(self._checkpoint_errors[profile_id])
         if any(key in request for key in ('taken_ids', 'your_ids', 'queue_ids', 'actions')):
             raise DashboardRequestError(
                 'Client-owned draft arrays are not accepted; use /api/action'
             )
         if 'revision' in request and request['revision'] != self._persistence_payload(profile_id)['revision']:
             raise DashboardRequestError('The draft changed in another tab. Reload before retrying.')
+        if profile_id in self._checkpoint_errors and (
+            not allow_checkpoint_error or profile_id not in self._checkpoint_baselines
+        ):
+            raise DashboardBlockedError(self._checkpoint_errors[profile_id])
         state = self._state[profile_id]
         if 'draft_slot' in request:
             raw_slot = request.get('draft_slot')
@@ -1170,7 +1220,7 @@ function showLeagueState(){
   for(const id of ['draft-slot','current-pick','sync-clock','recalculate','undo','snapshot']){
     $(id).disabled=!canSaveDraft || !loaded;
   }
-  $('new-draft').disabled=!canSaveDraft || (!loaded && selectedLeague().persistence.status!=='blocked');
+  $('new-draft').disabled=!canSaveDraft || (!loaded && !selectedLeague().persistence.can_reset);
 }
 async function submit(path, body){
   if(pending)return;
@@ -1491,7 +1541,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.input_snapshot is not None:
                     fresh_inputs = load_input_snapshot(args.input_snapshot, args.year)
                 elif not args.fresh and any(
-                    (checkpoint_root / _checkpoint_filename(profile)).exists() for profile in profiles
+                    (path := _resolve_checkpoint_path(checkpoint_root, profile)).exists()
+                    or path.is_symlink()
+                    for profile in profiles
                 ):
                     raise DashboardBlockedError(
                         'A saved draft exists. Use --input-snapshot to resume offline '

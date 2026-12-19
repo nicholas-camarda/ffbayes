@@ -25,7 +25,7 @@ local profile uses the same package and maintains its own draft state.
 | browser response | local `/api/board` endpoint | validated payload with stable IDs and digests |
 | private board snapshot | `runtime/runs/dashboard_2026/<timestamp>/snapshots/` | atomic save after provenance validation |
 | local input snapshot | explicit path from `--save-input-snapshot` | ESPN JSON, nflverse roster CSV, both manifests and reconstructed input digest |
-| draft checkpoint | `runtime/draft_state/<season>-<profile_id>.json` | private ordered history, profile and code binding, input reference and recommendation digest |
+| draft checkpoint | `runtime/draft_state/draft-<season>-<profile ID digest>.json` or existing `<season>-<sanitized profile ID>.json` | private ordered history, profile and code binding, input reference and recommendation digest |
 
 Fresh sources are fetched with cache mode `off`. Offline replay uses the
 explicitly supplied source snapshot, including the source fetch time for

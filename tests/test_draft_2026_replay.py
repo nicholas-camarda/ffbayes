@@ -104,7 +104,7 @@ def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
     live.handle_board({**request, 'draft_slot': 1})
     live.handle_action({**request, 'action': _record(1000)})
     committed = live.handle_action({**request, 'action': _record(1048, 'mine')})
-    checkpoint = tmp_path / 'runtime' / 'draft_state' / '2026-league.json'
+    checkpoint = live._checkpoint_path(live.profiles['league'])
     saved = checkpoint.read_bytes()
     package_bytes = package.read_bytes()
     assert b'permitted-inputs' not in saved
@@ -210,7 +210,12 @@ def test_cli_offline_replay_and_interrupted_save(tmp_path, monkeypatch):
     with pytest.raises(dashboard_app.DashboardBlockedError, match='original source snapshot'):
         new_draft.handle_board(request)
     assert checkpoint.read_bytes() == latest
-    reset = new_draft.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    reset_request = {**request, 'action': {'type': 'reset', 'confirm': True}}
+    with pytest.raises(dashboard_app.DashboardRequestError, match='Reload'):
+        new_draft.handle_action({**reset_request, 'revision': retry['persistence']['revision']})
+    assert checkpoint.read_bytes() == latest
+    revision = new_draft.leagues_payload()['leagues'][0]['persistence']['revision']
+    reset = new_draft.handle_action({**reset_request, 'revision': revision})
     assert reset['runtime_state']['actions'] == []
     assert [path.read_bytes() for path in (checkpoint.parent / 'archive').glob('*.json')] == [latest]
     second_bytes = new_package.read_bytes()

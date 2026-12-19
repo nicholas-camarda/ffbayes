@@ -263,7 +263,7 @@ def test_checkpoint_persists_slot_clock_actions_and_queue_across_restart(
         {'profile_id': 'bill', 'action': {'type': 'queue', 'player_id': second_id}}
     )
 
-    checkpoint = service.checkpoint_root / '2026-bill.json'
+    checkpoint = service._checkpoint_path(service.profiles['bill'])
     saved = json.loads(checkpoint.read_text(encoding='utf-8'))
     assert saved['schema_version'] == CHECKPOINT_SCHEMA_VERSION
     assert saved['runtime_state']['draft_slot'] == 4
@@ -288,7 +288,7 @@ def test_checkpoint_persists_slot_clock_actions_and_queue_across_restart(
 
 def test_checkpoint_rejects_corrupt_and_unresolved_state(service) -> None:
     service.handle_board({'profile_id': 'bill', 'draft_slot': 2})
-    checkpoint = service.checkpoint_root / '2026-bill.json'
+    checkpoint = service._checkpoint_path(service.profiles['bill'])
     checkpoint.write_text('{not-json', encoding='utf-8')
     restarted = DashboardService(
         service.fresh_inputs,
@@ -316,7 +316,7 @@ def test_checkpoint_rejects_profile_mismatch_and_unresolved_player(service) -> N
             'action': {'type': 'record', 'player_id': first_id, 'disposition': 'taken'},
         }
     )
-    checkpoint = service.checkpoint_root / '2026-bill.json'
+    checkpoint = service._checkpoint_path(service.profiles['bill'])
     value = json.loads(checkpoint.read_text(encoding='utf-8'))
     value['runtime_state']['actions'][0]['player_id'] = 999999
     checkpoint.write_text(json.dumps(value), encoding='utf-8')
@@ -350,6 +350,8 @@ def test_checkpoint_rejects_changed_profile_settings(service) -> None:
     )
     with pytest.raises(DashboardBlockedError, match='different league settings'):
         restarted.handle_board({'profile_id': 'bill'})
+    with pytest.raises(DashboardBlockedError, match='different league settings'):
+        restarted.handle_action({'profile_id': 'bill', 'action': {'type': 'reset', 'confirm': True}})
 
 
 def test_checkpoint_detects_another_live_session_before_overwrite(service) -> None:
@@ -423,7 +425,8 @@ def test_start_new_draft_requires_confirmation_and_archives_checkpoint(service) 
     assert reset['current_pick'] == 1
     assert reset['runtime_state']['actions'] == []
     assert reset['runtime_state']['draft_slot'] == 3
-    assert list((service.checkpoint_root / 'archive').glob('*-2026-bill.json'))
+    filename = service._checkpoint_path(service.profiles['bill']).name
+    assert list((service.checkpoint_root / 'archive').glob(f'*-{filename}'))
 
 
 def test_blocked_status_preserves_external_source_failure_details(tmp_path) -> None:
@@ -682,7 +685,7 @@ def test_conflicting_history_blocks_restore_and_export_without_overwriting(servi
     request = {'profile_id': 'bill'}
     for player_id in service.fresh_inputs.players['espn_id'].head(2):
         board = service.handle_action({**request, 'action': _record(player_id)})
-    checkpoint = service.checkpoint_root / '2026-bill.json'
+    checkpoint = service._checkpoint_path(service.profiles['bill'])
     saved = json.loads(checkpoint.read_text())
     history = saved['runtime_state']['actions']
     if fault == 'duplicate_pick':
@@ -767,7 +770,7 @@ def test_blocked_session_cannot_reset_a_repaired_checkpoint(service):
     request = {'profile_id': 'bill'}
     player = service.fresh_inputs.players['espn_id'].iloc[0]
     service.handle_action({**request, 'action': _record(player)})
-    checkpoint = service.checkpoint_root / '2026-bill.json'
+    checkpoint = service._checkpoint_path(service.profiles['bill'])
     saved = checkpoint.read_bytes()
     checkpoint.write_bytes(b'{incomplete')
     blocked = _restart(service)
@@ -781,13 +784,13 @@ def test_blocked_session_cannot_reset_a_repaired_checkpoint(service):
 def test_confirmed_reset_can_archive_unreadable_history(service):
     request = {'profile_id': 'bill'}
     service.handle_board({**request, 'current_pick': 8})
-    path = service.checkpoint_root / '2026-bill.json'
+    path = service._checkpoint_path(service.profiles['bill'])
     broken = b'{interrupted'
     path.write_bytes(broken)
     blocked = _restart(service)
     payload = blocked.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
     assert payload['current_pick'] == 1
-    (archive,) = (service.checkpoint_root / 'archive').glob('*-2026-bill.json')
+    (archive,) = (service.checkpoint_root / 'archive').glob(f'*-{path.name}')
     assert archive.read_bytes() == broken
     assert _restart(service).handle_board(request)['current_pick'] == 1
 
@@ -795,7 +798,7 @@ def test_confirmed_reset_can_archive_unreadable_history(service):
 def test_interrupted_reset_never_leaves_a_gap_in_the_active_save(service, monkeypatch):
     request = {'profile_id': 'bill'}
     service.handle_board({**request, 'current_pick': 7})
-    path = service.checkpoint_root / '2026-bill.json'
+    path = service._checkpoint_path(service.profiles['bill'])
     saved = path.read_bytes()
     replace_file = dashboard_app.os.replace
 
@@ -876,3 +879,148 @@ def test_output_validator_checks_coverage_against_board_even_when_rehashed(servi
     )
     with pytest.raises(dashboard_app.OutputProvenanceError, match='Coverage counts'):
         validate_output_provenance(payload)
+
+
+@pytest.mark.parametrize('operation', ['clock', 'pick', 'reset', 'snapshot'])
+def test_pre_restart_revision_cannot_write_to_new_service(service, operation):
+    request = {'profile_id': 'bill'}
+    # Reset exercises an existing checkpoint with byte-identical history across
+    # restarts. The other operations exercise an untouched draft.
+    if operation == 'reset':
+        service.handle_action({**request, 'action': _record(1000)})
+    old = service.handle_board(request)['persistence']['revision']
+    restarted = _restart(service)
+    current = restarted.handle_board(request)
+    write = {
+        'clock': lambda req: restarted.handle_board({**req, 'current_pick': 3}),
+        'pick': lambda req: restarted.handle_action({**req, 'action': _record(1001)}),
+        'reset': lambda req: restarted.handle_action(
+            {**req, 'action': {'type': 'reset', 'confirm': True}}
+        ),
+        'snapshot': restarted.write_snapshot,
+    }[operation]
+    with pytest.raises(DashboardRequestError, match='Reload'):
+        write({**request, 'revision': old})
+    assert restarted.handle_board(request)['runtime_state'] == current['runtime_state']
+    write({**request, 'revision': current['persistence']['revision']})
+
+
+def test_foreign_legacy_checkpoint_cannot_be_archived_by_alias(service):
+    first, second = _profile('east coast', 2), _profile('east-coast', 1)
+    first_session = DashboardService(
+        service.fresh_inputs, [first], project_root=service.project_root,
+        run_root=service.run_root, code_revision=service.code_revision,
+    )
+    first_session.handle_action({'profile_id': first.profile_id, 'action': _record(1000)})
+    legacy = service.checkpoint_root / '2026-east-coast.json'
+    first_path = first_session._checkpoint_path(first)
+    if first_path != legacy:
+        first_path.rename(legacy)
+    saved = legacy.read_bytes()
+    second_session = DashboardService(
+        service.fresh_inputs, [second], project_root=service.project_root,
+        run_root=service.run_root, code_revision=service.code_revision,
+    )
+    revision = second_session.leagues_payload()['leagues'][0]['persistence']['revision']
+    with pytest.raises(DashboardBlockedError, match='does not match league|belongs'):
+        second_session.handle_action({
+            'profile_id': second.profile_id, 'revision': revision,
+            'action': {'type': 'reset', 'confirm': True},
+        })
+    assert legacy.read_bytes() == saved
+    assert not (service.checkpoint_root / 'archive').exists()
+
+
+@pytest.mark.parametrize('ids', [('east coast', 'east-coast'), ('East', 'east')])
+def test_distinct_profiles_use_distinct_checkpoints_and_revisions(service, ids):
+    first, second = [_profile(profile_id, 2) for profile_id in ids]
+    both = DashboardService(
+        service.fresh_inputs, [first, second], project_root=service.project_root,
+        run_root=service.run_root, code_revision=service.code_revision,
+    )
+    left = {'profile_id': first.profile_id}
+    right = {'profile_id': second.profile_id}
+    wrong = both.handle_board(left)['persistence']['revision']
+    right_revision = both.handle_board(right)['persistence']['revision']
+    with pytest.raises(DashboardRequestError, match='Reload'):
+        both.handle_action({**right, 'revision': wrong, 'action': _record(1001)})
+    both.handle_action({**left, 'revision': wrong, 'action': _record(1000)})
+    both.handle_action({**right, 'revision': right_revision, 'action': _record(1001)})
+    paths = [both._checkpoint_path(profile) for profile in (first, second)]
+    assert paths[0].name.casefold() != paths[1].name.casefold()
+    restarted = _restart(both)
+    assert restarted.handle_board(left)['runtime_state']['taken_ids'] == [1000]
+    assert restarted.handle_board(right)['runtime_state']['taken_ids'] == [1001]
+
+
+def test_legacy_checkpoint_resumes_and_conflicting_locations_block(service):
+    request = {'profile_id': 'bill'}
+    service.handle_action({**request, 'action': _record(1000)})
+    canonical = service._checkpoint_path(service.profiles['bill'])
+    legacy = service.checkpoint_root / '2026-BILL.json'
+    canonical.rename(legacy)
+    resumed = _restart(service)
+    assert resumed.handle_board(request)['runtime_state']['taken_ids'] == [1000]
+    resumed.handle_action({**request, 'action': _record(1001)})
+    assert not canonical.exists()
+    saved = legacy.read_bytes()
+    canonical.write_bytes(saved)
+    blocked = _restart(service)
+    with pytest.raises(DashboardBlockedError, match='Multiple checkpoints'):
+        blocked.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert legacy.read_bytes() == canonical.read_bytes() == saved
+
+
+def test_unreadable_legacy_checkpoint_requires_manual_recovery(service):
+    legacy = service.checkpoint_root / '2026-BILL.json'
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b'{incomplete')
+    restarted = _restart(service)
+    request = {'profile_id': 'bill'}
+    with pytest.raises(DashboardBlockedError, match='unreadable.*Move it aside'):
+        restarted.handle_action({**request, 'action': {'type': 'reset', 'confirm': True}})
+    assert legacy.read_bytes() == b'{incomplete'
+    assert not restarted._checkpoint_path(restarted.profiles['bill']).with_suffix('.lock').exists()
+
+
+def test_new_save_cannot_hide_a_legacy_file_added_after_startup(service):
+    legacy = service.checkpoint_root / '2026-bill.json'
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b'{interrupted')
+    with pytest.raises(DashboardPersistenceError, match='location changed'):
+        service.handle_action({'profile_id': 'bill', 'action': _record(1000)})
+    assert list(service.checkpoint_root.glob('*.json')) == [legacy]
+    assert legacy.read_bytes() == b'{interrupted'
+
+
+def test_foreign_checkpoint_at_canonical_path_cannot_reset(service):
+    service.handle_action({'profile_id': 'family', 'action': _record(1000)})
+    path = service._checkpoint_path(service.profiles['bill'])
+    saved = service._checkpoint_path(service.profiles['family']).read_bytes()
+    path.write_bytes(saved)
+    restarted = _restart(service)
+    assert not restarted.status_payload()['persistence']['bill']['can_reset']
+    with pytest.raises(DashboardBlockedError, match='does not match league'):
+        restarted.handle_action({'profile_id': 'bill', 'action': {'type': 'reset', 'confirm': True}})
+    assert path.read_bytes() == saved
+    assert not (path.parent / 'archive').exists()
+
+
+def test_racing_first_saves_commit_only_one_history(service):
+    request = {'profile_id': 'bill'}
+    other = _restart(service)
+
+    def save(session, player):
+        revision = session.handle_board(request)['persistence']['revision']
+        try:
+            session.handle_action({**request, 'revision': revision, 'action': _record(player)})
+        except DashboardPersistenceError as exc:
+            assert 'another dashboard session' in str(exc)
+            return None
+        return player
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, [service, other], [1000, 1001]))
+    assert results.count(None) == 1
+    winner = [player for player in results if player is not None]
+    assert _restart(service).handle_board(request)['runtime_state']['taken_ids'] == winner
