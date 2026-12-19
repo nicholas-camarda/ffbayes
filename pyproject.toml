@@ -56,3 +56,6 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["ffbayes*"]
+
+[tool.setuptools.package-data]
+"ffbayes.draft_2026" = ["browser/*.html", "browser/*.css", "browser/*.js"]

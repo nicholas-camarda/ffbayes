@@ -46,6 +46,16 @@ def dashboard_client(proc, profile_id):
     else:
         raise AssertionError('launch failed')
 
+    with urlopen(url, timeout=20) as response:
+        page = response.read().decode('utf-8')
+        demo = profile_id == 'demo'
+        assert response.headers['X-FFBayes-Mode'] == ('demo' if demo else 'regular')
+        assert f'const demo={str(demo).lower()};' in page
+        assert page.count('<style>') == 4 and '<script>' in page
+        assert '<script src' not in page and '<link' not in page
+        assert '__SEASON__' not in page and '__DEMO' not in page
+        assert 'id="sync-clock"' in page and 'id="snapshot"' in page
+
     def post(endpoint, **fields):
         data = json.dumps(dict(profile_id=profile_id, **fields)).encode()
         with urlopen(Request(url + endpoint, data=data), timeout=20) as response:
