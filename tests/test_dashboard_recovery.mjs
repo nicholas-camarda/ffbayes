@@ -42,29 +42,70 @@ try {
       assert.equal(read(bill), original);
 
       const selector = second.getByRole('combobox', {name:'League', exact:true});
-      assert.deepEqual(await selector.locator('option').allTextContents(),
-        ['bill · Twin <draft>', 'family · Twin <draft>', 'Draft recovery']);
-      await selector.selectOption({label:'family · Twin <draft>'});
-      await second.locator('#current-pick-hero').filter({hasText:'Pick 1'}).waitFor();
-      await second.locator('[data-action="mine"]').first().click();
-      await second.locator('#current-pick-hero').filter({hasText:'Pick 2'}).waitFor();
-      const family = saves().find(name => name !== bill);
+      const labels = await selector.locator('option').allTextContents();
+      assert.equal(new Set(labels).size, 3, JSON.stringify(labels));
+      assert.deepEqual(labels, [
+        '1. bill · Twin <draft>', '2. family · Twin <draft>', '3. recovery · family · Twin <draft>',
+      ]);
+      const confirmReset = async (label, accept) => {
+        if (await second.locator('#settings-panel').isHidden()) await second.locator('#settings-toggle').click();
+        assert.ok((await second.locator('#league-settings').innerText()).startsWith(label+' · '));
+        const dialog = second.waitForEvent('dialog');
+        const reset = second.getByRole('button', {name:'Start new draft'}).press('Enter');
+        const prompt = await dialog;
+        const message = prompt.message();
+        if (accept) await prompt.accept();
+        else await prompt.dismiss();
+        await reset;
+        assert.equal(message, 'Start a new draft for '+label+'? The current saved state will be archived.');
+      };
+      const savePick = async (label, id) => {
+        await selector.selectOption({label});
+        await second.locator('#current-pick-hero').filter({hasText:'Pick 1'}).waitFor();
+        await second.locator('[data-action="mine"]').first().click();
+        await second.locator('#current-pick-hero').filter({hasText:'Pick 2'}).waitFor();
+        return saves().find(name => JSON.parse(read(name)).profile_id === id);
+      };
+      await confirmReset(labels[0], false);
+      const recovery = await savePick(labels[2], 'recovery');
+      const untouched = read(recovery);
+      await confirmReset(labels[2], false);
+      const family = await savePick(labels[1], 'family');
       const prior = read(family);
-      assert.equal(JSON.parse(prior).profile_id, 'family');
-      if (await second.locator('#settings-panel').isHidden()) await second.locator('#settings-toggle').click();
-      const dialog = second.waitForEvent('dialog');
-      const reset = second.getByRole('button', {name:'Start new draft'}).press('Enter');
-      const prompt = await dialog;
-      const message = prompt.message();
-      await prompt.accept();
-      await reset;
-      assert.match(message, /for family · Twin <draft>\?/);
+      await confirmReset(labels[1], true);
       await second.locator('#status').filter({hasText:'prior state archived'}).waitFor();
       assert.equal(read(bill), original);
+      assert.equal(read(recovery), untouched);
       const archives = readdirSync(join(shared, 'archive'));
       assert.equal(archives.length, 1);
       assert.equal(read(join('archive', archives[0])), prior);
       assert.equal(JSON.parse(read(family)).runtime_state.current_pick, 1);
+
+      // A unique third name needs no number or profile ID.
+      await second.route('**/api/leagues', async route => {
+        const response = await route.fetch();
+        const {leagues} = await response.json();
+        leagues[2].league_name = 'Draft recovery';
+        await route.fulfill({response, json:{leagues}});
+      }, {times:1});
+      await second.reload({waitUntil:'networkidle'});
+      assert.deepEqual(await selector.locator('option').allTextContents(),
+        ['bill · Twin <draft>', 'family · Twin <draft>', 'Draft recovery']);
+
+      // Two different ID/name splits produce exactly the same joined text.
+      await second.route('**/api/leagues', async route => {
+        const response = await route.fetch();
+        const {leagues} = await response.json();
+        const extra = ['bill · west', 'other'].map(profile_id =>
+          ({...leagues[0], profile_id, league_name:'Twin'}));
+        leagues[0].league_name = leagues[1].league_name = 'west · Twin';
+        await route.fulfill({response, json:{leagues:[...leagues, ...extra]}});
+      });
+      await second.reload({waitUntil:'networkidle'});
+      const options = await selector.locator('option').allTextContents();
+      assert.equal(options[0], '1. bill · west · Twin');
+      assert.equal(options[3], '4. bill · west · Twin');
+      assert.equal(new Set(options).size, 5);
     }, 10000, env);
   }, env);
 } finally {

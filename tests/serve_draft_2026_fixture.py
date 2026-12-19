@@ -39,7 +39,7 @@ service = DashboardService(
     [
         replace(_profile('bill', 2), league_name='Twin <draft>' if shared else 'Practice league'),
         replace(_profile('family', 1), league_name='Twin <draft>' if shared else 'Second league'),
-        replace(_profile('recovery', 1), league_name='Draft recovery'),
+        replace(_profile('recovery', 1), league_name='family · Twin <draft>' if shared else 'Draft recovery'),
     ],
     project_root=Path.cwd(),
     run_root=Path.cwd() / 'runtime' / 'runs' / 'browser-fixture',

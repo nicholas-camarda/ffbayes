@@ -1034,13 +1034,21 @@ summary:hover{color:#fff}
 let leagues=[];let currentPayload=null;let pending=false;let clockDirty=false;let canSaveDraft=false;const $=id=>document.getElementById(id);const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);const esc=v=>String(v==null?'—':v);
 function showBlocked(message){$('blocked').classList.remove('hidden');$('ready').classList.add('hidden');$('blocked').textContent='Dashboard blocked: '+message;}
 function selectedLeague(){return leagues.find(x=>x.profile_id===$('league').value);}
-function leagueLabel(league){
-  return leagues.some(other=>other!==league && other.league_name===league.league_name)
-    ? league.profile_id+' · '+league.league_name : league.league_name;
+function labelLeagues(){
+  const identified=league=>league.profile_id+' · '+league.league_name;
+  for(const league of leagues){
+    const shared=leagues.some(other=>other!==league && other.league_name===league.league_name);
+    league.label=shared?identified(league):league.league_name;
+  }
+  // Names and IDs can both contain the separator. Compare complete visible labels.
+  const labels=leagues.map(league=>league.label.trim().replace(/\s+/g,' ').normalize());
+  if(new Set(labels).size!==leagues.length){
+    leagues.forEach((league,index)=>{league.label=(index+1)+'. '+identified(league);});
+  }
 }
 function rememberedLeague(){try{return localStorage.getItem('ffbayes-profile')}catch(_){return null;}}
 function rememberLeague(profileId){try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
-function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=leagueLabel(league)+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
+function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.label+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
 function requestClock(){return{profile_id:$('league').value,draft_slot:$('draft-slot').value===''?null:Number($('draft-slot').value),current_pick:Number($('current-pick').value||1)};}
 async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error||'Request failed'),{conflict:response.status===409});return data;}
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
@@ -1377,7 +1385,7 @@ $('sync-clock').addEventListener('click',()=>refresh());
 $('recalculate').addEventListener('click',()=>refresh());
 $('undo').addEventListener('click',event=>{if(event.detail<=1)perform({type:'undo'});});
 $('new-draft').addEventListener('click',()=>{
-  if(window.confirm('Start a new draft for '+leagueLabel(selectedLeague())+'? The current saved state will be archived.')){
+  if(window.confirm('Start a new draft for '+selectedLeague().label+'? The current saved state will be archived.')){
     perform({type:'reset',confirm:true});
   }
 });
@@ -1388,7 +1396,7 @@ $('board').addEventListener('click',event=>{
   const type=button.dataset.type;
   perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
 });
-(async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=leagueLabel(league);option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
+(async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
 </script></body></html>"""
 
 

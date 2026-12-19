@@ -113,7 +113,9 @@ is missing or damaged, preserve any remaining files and restore a verified
 copy before retrying. The dashboard does not poll while idle.
 
 When league names match, the selector and **Start new draft** confirmation
-show the profile ID before the name. Check that ID before archiving.
+show the profile ID before the name. If labels still match, the dashboard
+numbers every option in list order and shows the same number in settings
+and confirmation. Check the profile ID before archiving.
 
 To fetch new inputs while a checkpoint exists, start with `--fresh` and
 `--save-input-snapshot` pointing to a new file. Then confirm **Start new
