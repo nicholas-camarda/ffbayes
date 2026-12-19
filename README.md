@@ -6,10 +6,22 @@ produce a local, interactive board.
 
 ## Quick start
 
+Use Python 3.10 in a fresh environment. From the repository root, choose
+either Conda or pip. Both install PyArrow for the public roster conversion.
+
+With Conda, run the following commands.
+
 ```bash
 conda env create -f environment.yml
 conda activate ffbayes
-pip install -e .
+python -m pip install -e .
+```
+
+With pip in an activated virtual environment, run `python -m pip install -e .`.
+
+Start the dashboard from the same environment.
+
+```bash
 ffbayes dashboard --year 2026
 ```
 
@@ -110,23 +122,37 @@ and ignored by Git.
 
 ## Development checks
 
-The browser smoke sidecar uses Node.js 22, matching CI. Install that runtime
-before running the commands below.
+Run the Python checks in the active environment. These use offline fixtures
+and work without Node or a browser.
 
 ```bash
-PYTHONPATH=src pytest -q
-PYTHONPATH=src mypy src/ffbayes
-PYTHONPATH=src ruff check src tests
-npm ci
-npx playwright install chromium
-PYTHON=/path/to/ffbayes/bin/python node tests/test_draft_2026_dashboard_browser.mjs
-PYTHON=/path/to/ffbayes/bin/python npm test
+python -m pip install -e '.[dev]'
+python -m pip check
+python -m pytest -q
+ruff check tests src
+mypy src
 ```
 
-The root `npm test` and `npm run smoke` commands run the deterministic browser
-smoke against the Python fixture service. Set `PYTHON` to the executable from
-the environment where the project dependencies are installed when `python` is
-not the desired interpreter.
+Run the browser checks separately with Node.js 22 and the same Python
+environment. CI uses Ubuntu 24.04. On macOS, use the commands below.
+On a fresh Ubuntu 24.04 host, add `--with-deps` to the install command
+to install the required system libraries.
+
+```bash
+npm ci
+npx playwright install chromium --only-shell
+npm test
+```
+
+`npm test` and `npm run smoke` run the same checks for fixture startup,
+draft interactions and literal display of hostile text. Set `PYTHON` to
+your environment's Python executable if it is not first on your path.
+
+A successful installation can still show **Blocked** when current-season
+sources are missing, stale or incomplete. Read the reported source and
+failure before drafting. A missing module indicates an installation
+problem. The offline checks exercise both a populated board and a failed
+fetch without relying on current-season availability.
 
 The public operator surface is the single `ffbayes dashboard` command. Run
 `ffbayes dashboard --help` for its complete option list.

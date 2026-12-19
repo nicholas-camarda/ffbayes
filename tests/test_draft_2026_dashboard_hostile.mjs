@@ -1,28 +1,6 @@
-import process from 'node:process';
-import readline from 'node:readline';
-import { spawn } from 'node:child_process';
-import { chromium } from 'playwright';
+import { withDashboard } from './browser_fixture.mjs';
 
-const python = process.env.PYTHON || 'python';
-const serverProcess = spawn(python, ['tests/serve_draft_2026_hostile_fixture.py'], {
-  cwd: process.cwd(),
-  env: { ...process.env, PYTHONPATH: 'src:tests' },
-  stdio: ['ignore', 'pipe', 'inherit'],
-});
-const lines = readline.createInterface({ input: serverProcess.stdout });
-const port = await new Promise((resolve, reject) => {
-  const timeout = setTimeout(() => reject(new Error('Timed out waiting for hostile fixture service')), 10000);
-  lines.on('line', (line) => {
-    if (line.startsWith('PORT=')) {
-      clearTimeout(timeout);
-      resolve(Number(line.slice('PORT='.length)));
-    }
-  });
-  serverProcess.once('error', reject);
-});
-
-const browser = await chromium.launch({ headless: true });
-try {
+await withDashboard('tests/serve_draft_2026_hostile_fixture.py', async (browser, port) => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
   await page.locator('#ready').waitFor({ state: 'visible' });
@@ -44,7 +22,4 @@ try {
     throw new Error(`Hostile input created DOM or executed code: ${JSON.stringify(result)}`);
   }
   console.log('2026 hostile dashboard rendering test passed');
-} finally {
-  await browser.close();
-  serverProcess.kill('SIGTERM');
-}
+});
