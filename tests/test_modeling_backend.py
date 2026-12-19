@@ -506,3 +506,42 @@ def test_public_evaluation_market_checks_reject_invalid_raw_input(
             evaluate_baselines(
                 frame, profile(), policies=['legacy_ffbayes'], synthetic=True
             )
+
+
+@pytest.mark.parametrize('case', ['same', 'hardlink', 'symlink', 'existing', 'race', 'interrupt'])
+def test_evaluation_never_replaces_evidence(tmp_path, case, monkeypatch):
+    import os
+
+    source = tmp_path / 'input.json'
+    original = json.dumps({'profile': profile().to_dict(), 'players': players().to_dict(orient='records')})
+    source.write_text(original)
+    target = tmp_path / 'result.json'
+    if case == 'same':
+        target = source
+    elif case == 'hardlink':
+        target.hardlink_to(source)
+    elif case == 'symlink':
+        target.symlink_to(source)
+    elif case == 'existing':
+        target.write_text('previous')
+    elif case == 'race':
+        link = os.link
+
+        def competing_writer(temp, dest):
+            target.write_text('winner')
+            link(temp, dest)
+
+        monkeypatch.setattr(os, 'link', competing_writer)
+    else:
+        def interrupt(fd):
+            raise OSError('interrupted')
+
+        monkeypatch.setattr(os, 'fsync', interrupt)
+    status = main(['--input', str(source), '--output', str(target), '--synthetic', '--policy', 'adp'])
+    assert source.read_text() == original
+    if case == 'interrupt':
+        assert not target.exists()
+    elif case in {'race', 'existing'}:
+        assert target.read_text() == ('winner' if case == 'race' else 'previous')
+    assert status != 0
+    assert not list(tmp_path.glob('*.tmp'))

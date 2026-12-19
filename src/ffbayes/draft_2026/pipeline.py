@@ -11,12 +11,12 @@ import math
 import os
 import re
 import subprocess
-import tempfile
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence, TypeGuard
+from uuid import uuid4
 
 import nflreadpy as nfl
 import pandas as pd
@@ -36,17 +36,45 @@ from ffbayes.draft_2026.sources import (
     reconcile_current_players,
     validate_source_coverage,
 )
+from ffbayes.storage import private_directory, publish
 
 SCHEMA_VERSION = 'draft_2026_v1'
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+PACKAGE = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = PACKAGE.parents[1]
+SUPPORTED_SEASONS = (2026, 2027)
+
+
+def _git_environment() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+
+def project_directory(explicit: Path | None, checkout: Path) -> Path:
+    if explicit is not None:
+        root = explicit.expanduser().resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError(f'Expected a project directory: {root}')
+        return root
+    if PACKAGE.parent.name != 'src' or not (PROJECT_ROOT / 'pyproject.toml').is_file():
+        raise ValueError('Installed command requires --project-root pointing to an existing data directory')
+    if (checkout / '.git').is_file():
+        common = subprocess.check_output(
+            ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            cwd=checkout, text=True, env=_git_environment(),
+        )
+        return Path(common.strip()).parent
+    return checkout
+
+
 PROFILE_ROOT = PROJECT_ROOT / 'config' / 'leagues'
 EXAMPLE_PROFILE = PROFILE_ROOT / 'example_2026.json'
 
 
-def default_profile_paths() -> tuple[Path, ...]:
+def default_profile_paths(root: Path | None = None, year: int = 2026) -> tuple[Path, ...]:
     """Return local profiles when present, otherwise the portable example."""
-    local_profiles = tuple(sorted(PROFILE_ROOT.glob('*.local.json')))
-    return local_profiles or (EXAMPLE_PROFILE,)
+    directory = root / 'config' / 'leagues' if root else PROFILE_ROOT
+    local_profiles = tuple(sorted(directory.glob('*.local.json')))
+    example = directory / f'example_{year}.json' if root else EXAMPLE_PROFILE
+    return local_profiles or (example,)
 
 
 class OutputProvenanceError(ValueError):
@@ -63,6 +91,7 @@ class FreshInputs:
     roster_manifest: dict[str, Any]
     players: pd.DataFrame
     coverage: dict[str, Any]
+    snapshot_sha256: str | None = None
 
 
 def _canonical_json(value: Any) -> str:
@@ -654,9 +683,9 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>{title} 2026 Draft Board</title>
+<title>{title} {payload['season']} Draft Board</title>
 <style>body{{font-family:system-ui;margin:2rem;background:#07111f;color:#f8fafc}}table{{border-collapse:collapse;width:100%}}th,td{{padding:.55rem;border-bottom:1px solid #334155;text-align:left}}th{{position:sticky;top:0;background:#0f172a}}.meta{{color:#94a3b8}}</style></head>
-<body><h1>{title} — 2026 Draft Board</h1>
+<body><h1>{title} — {payload['season']} Draft Board</h1>
 <p class="meta">Generated {html.escape(str(payload['generated_at']))}; next pick {payload['next_pick'] if payload['next_pick'] is not None else timing_label}; validated current inputs only.</p>
 <section id="recommendation-panel"><h2>Recommendation and evidence</h2><p>{primary_text}</p></section>
 <section id="positional-cliffs"><h2>Positional cliffs</h2><ul>{cliff_rows}</ul></section>
@@ -666,21 +695,28 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
 
 
 def _git_revision(project_root: Path, *, require_clean: bool = False) -> str:
-    if require_clean:
-        status = subprocess.run(
-            ['git', '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', 'src'],
-            cwd=project_root, check=True, capture_output=True, text=True,
-        )
-        if status.stdout:
+    # The caller's data root may belong to another checkout or no repository.
+    files = {path.relative_to(PACKAGE).as_posix(): path.read_bytes()
+             for path in sorted(PACKAGE.rglob('*.py'))}
+    if PACKAGE.parent.name == 'src' and (PROJECT_ROOT / '.git').exists():
+        env = _git_environment()
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(['git', *args], cwd=PROJECT_ROOT, env=env, text=True).strip()
+
+        revision = git('rev-parse', 'HEAD')
+        tracked = {}
+        for line in git('ls-tree', '-r', revision, '--', 'src/ffbayes').splitlines():
+            metadata, name = line.split('\t', 1)
+            if name.endswith('.py'):
+                tracked[name.removeprefix('src/ffbayes/')] = metadata.split()[2]
+        if tracked == {name: hashlib.new('sha1' if len(revision) == 40 else 'sha256',
+                        f'blob {len(data)}\0'.encode() + data).hexdigest()
+                       for name, data in files.items()}:
+            return revision
+        if require_clean:
             raise OutputProvenanceError('Commit or restore scoring source changes before starting the dashboard')
-    result = subprocess.run(
-        ['git', 'rev-parse', 'HEAD'],
-        cwd=project_root,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
+    return 'sha256:' + _sha256_json({name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
 
 
 def _roster_csv(roster: pd.DataFrame) -> str:
@@ -774,10 +810,12 @@ def _read_input_snapshot(value: Any, season: int) -> FreshInputs:
 
 def load_input_snapshot(path: Path, season: int) -> FreshInputs:
     """Verify a supplied local snapshot and reconstruct scoring inputs offline."""
-    return _read_input_snapshot(json.loads(path.read_text(encoding='utf-8')), season)
+    raw = path.read_bytes()
+    return replace(_read_input_snapshot(json.loads(raw.decode('utf-8')), season),
+                   snapshot_sha256=hashlib.sha256(raw).hexdigest())
 
 
-def save_input_snapshot(path: Path, inputs: FreshInputs, season: int) -> None:
+def save_input_snapshot(path: Path, inputs: FreshInputs, season: int) -> FreshInputs:
     """Write an explicitly requested local snapshot without overwriting prior evidence."""
     value = {
         'schema_version': 'draft_2026_inputs_v1',
@@ -788,16 +826,9 @@ def save_input_snapshot(path: Path, inputs: FreshInputs, season: int) -> None:
         'coverage_report': inputs.coverage,
     }
     _read_input_snapshot(value, season)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.draft-inputs-', suffix='.tmp')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            handle.write(_canonical_json(value))
-            handle.write('\n')
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.link(temporary, path)
-    finally:
-        os.unlink(temporary)
+    text = _canonical_json(value) + '\n'
+    publish(path, text)
+    return replace(inputs, snapshot_sha256=hashlib.sha256(text.encode()).hexdigest())
 
 
 def run_profile(
@@ -852,20 +883,25 @@ def run_profile(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description='Build fail-closed, league-specific 2026 draft boards.'
+        description='Build fail-closed, league-specific draft boards.'
     )
+    parser.add_argument('--project-root', type=Path)
     parser.add_argument('--profile', action='append', type=Path)
 
     parser.add_argument(
-        '--output-root', type=Path, default=PROJECT_ROOT / 'runtime' / 'runs' / 'draft_2026'
+        '--output-root', type=Path
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    project_root = PROJECT_ROOT
-    profile_paths = tuple(args.profile or default_profile_paths())
+    try:
+        project_root = project_directory(args.project_root, PROJECT_ROOT)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({'status': 'blocked', 'error': str(exc)}))
+        return 2
+    profile_paths = tuple(args.profile or default_profile_paths(project_root))
     profiles: list[LeagueProfile] = []
     failures: list[dict[str, Any]] = []
     for path in profile_paths:
@@ -908,7 +944,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        fresh_inputs = load_fresh_inputs(seasons.pop())
+        season = seasons.pop()
+        if season not in SUPPORTED_SEASONS:
+            print(json.dumps({'status': 'blocked', 'error': f'Unsupported season {season}'}))
+            return 2
+        fresh_inputs = load_fresh_inputs(season)
         for profile in profiles:
             build_draft_board(fresh_inputs.players, profile)
     except requests.RequestException as exc:
@@ -962,7 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps(
                 {
                     'status': 'blocked',
-                    'source': '2026 public player, projection, ADP, or roster inputs',
+                    'source': f'{season} public player, projection, ADP, or roster inputs',
                     'failure_mode': str(exc),
                     'transience': (
                         'unknown; source content or league model is semantically inadequate'
@@ -980,10 +1020,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 4
 
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    output_root = args.output_root or project_root / 'runtime' / 'runs' / f'draft_{season}'
+    run_root = output_root / f'{timestamp}-{uuid4().hex}'
+    private_directory(run_root)
     for profile in profiles:
         run_profile(
             profile,
-            args.output_root / timestamp / profile.profile_id,
+            run_root / _sha256_json(profile.profile_id),
             project_root=project_root,
             fresh_inputs=fresh_inputs,
         )

@@ -1,4 +1,4 @@
-"""One-command, loopback-only 2026 draft dashboard service."""
+"""One-command, loopback-only draft dashboard service."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from ffbayes.draft_2026.engine import build_draft_board
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
 from ffbayes.draft_2026.pipeline import (
     PROJECT_ROOT,
+    SUPPORTED_SEASONS,
     FreshInputs,
     OutputProvenanceError,
     _git_revision,
@@ -38,9 +39,11 @@ from ffbayes.draft_2026.pipeline import (
     load_fresh_inputs,
     load_input_snapshot,
     player_input_digest,
+    project_directory,
     save_input_snapshot,
 )
 from ffbayes.draft_2026.sources import SemanticInputError
+from ffbayes.storage import check_directory, private_directory, publish
 
 
 class DashboardRequestError(ValueError):
@@ -68,6 +71,7 @@ def _checkpoint_filename(profile: LeagueProfile) -> str:
 
 
 def _resolve_checkpoint_path(root: Path, profile: LeagueProfile) -> Path:
+    check_directory(root)
     canonical = root / _checkpoint_filename(profile)
     legacy_name = f'{profile.season}-{_safe_filename(profile.profile_id)}.json'
     try:
@@ -86,7 +90,13 @@ def _resolve_checkpoint_path(root: Path, profile: LeagueProfile) -> Path:
             f'Checkpoint {path.name} is a symbolic link. Back up its target and restore '
             'a verified regular file before restarting.'
         )
+    if matches and not path.is_file():
+        raise DashboardPersistenceError(f'Expected a regular checkpoint file at {path}')
     return path
+
+
+def _open_lock(path: Path):
+    return os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'r+')
 
 
 def _recommendation_digest(payload: Mapping[str, Any]) -> str:
@@ -166,12 +176,16 @@ class DashboardService:
         project_root: Path,
         run_root: Path,
         code_revision: str,
+        season: int | None = None,
+        snapshot_path: Path | None = None,
         offline: bool = False,
         can_save_draft: bool = True,
         checkpoint_root: Path | None = None,
         blocked_error: str | None = None,
         blocked_details: Mapping[str, Any] | None = None,
     ) -> None:
+        self.season = season if season is not None else (profiles[0].season if profiles else 2026)
+        self.snapshot_path = snapshot_path
         self.fresh_inputs = fresh_inputs
         players_sha256 = (
             player_input_digest(fresh_inputs.players) if fresh_inputs is not None else ''
@@ -377,6 +391,10 @@ class DashboardService:
                 'Checkpoint requires its original source snapshot. '
                 'Restart with that file using --input-snapshot.'
             )
+        if 'snapshot_sha256' in value and (
+            not self.fresh_inputs or value['snapshot_sha256'] != self.fresh_inputs.snapshot_sha256
+        ):
+            raise DashboardPersistenceError('Checkpoint requires the exact original source snapshot file')
         if value.get('code_revision') != self.code_revision:
             raise DashboardPersistenceError('Checkpoint requires its original code revision')
         state = self._state_from_runtime(profile, runtime_state, self._known_ids())
@@ -395,6 +413,14 @@ class DashboardService:
         return state
 
     def _check_saved_revision(self, profile: LeagueProfile) -> None:
+        if self.snapshot_path and self.fresh_inputs:
+            try:
+                if (self.snapshot_path.is_symlink() or not self.snapshot_path.is_file()
+                        or hashlib.sha256(self.snapshot_path.read_bytes()).hexdigest()
+                        != self.fresh_inputs.snapshot_sha256):
+                    raise DashboardConflictError(f'Restore the original input snapshot at {self.snapshot_path}')
+            except OSError as exc:
+                raise DashboardConflictError(f'Could not verify {self.snapshot_path}: {exc}') from exc
         path = self._checkpoint_path(profile)
         try:
             if _resolve_checkpoint_path(self.checkpoint_root, profile) != path:
@@ -428,7 +454,7 @@ class DashboardService:
     def _require_draft_writes(self) -> None:
         if not self.can_save_draft:
             raise DashboardPersistenceError(
-                'Read-only preview. Restart with --save-input-snapshot or --input-snapshot to save.'
+                'Read-only preview. Restart with --record, --save-input-snapshot or --input-snapshot to save.'
             )
 
     def _write_checkpoint(
@@ -439,8 +465,8 @@ class DashboardService:
         path = self._checkpoint_path(profile)
         lock_path = self._checkpoint_lock_path(profile)
         try:
-            self.checkpoint_root.mkdir(parents=True, exist_ok=True)
-            with lock_path.open('a+', encoding='utf-8') as lock_handle:
+            private_directory(self.checkpoint_root, allow_legacy=True)
+            with _open_lock(lock_path) as lock_handle:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
                 self._check_saved_revision(profile)
                 now = datetime.now(timezone.utc)
@@ -457,6 +483,8 @@ class DashboardService:
                     'saved_at': now.isoformat(),
                     'runtime_state': runtime_state,
                 }
+                if self.fresh_inputs and self.fresh_inputs.snapshot_sha256:
+                    checkpoint['snapshot_sha256'] = self.fresh_inputs.snapshot_sha256
                 raw = (json.dumps(checkpoint, indent=2, sort_keys=True) + '\n').encode('utf-8')
                 fd, temporary_name = tempfile.mkstemp(
                     dir=self.checkpoint_root, prefix=f'.{path.name}.', suffix='.tmp'
@@ -469,11 +497,14 @@ class DashboardService:
                     archived = reset and path.exists()
                     if archived:
                         archive = self.checkpoint_root / 'archive'
-                        archive.mkdir(exist_ok=True)
+                        private_directory(archive)
                         stamp = now.strftime('%Y%m%dT%H%M%S%fZ')
                         # Keep both names until the fully written new file replaces the live one.
                         os.link(path, archive / f'{stamp}-{path.name}')
-                    os.replace(temporary_name, path)
+                    if self._checkpoint_baselines[profile.profile_id] is None:
+                        os.link(temporary_name, path)
+                    else:
+                        os.replace(temporary_name, path)
                 finally:
                     if os.path.exists(temporary_name):
                         os.unlink(temporary_name)
@@ -496,7 +527,7 @@ class DashboardService:
         if self.blocked_error:
             payload = {
                 'status': 'blocked',
-                'season': 2026,
+                'season': self.season,
                 'error': self.blocked_error,
                 'dependent_features': [
                     'current-player universe',
@@ -510,10 +541,10 @@ class DashboardService:
             payload.update(self.blocked_details)
             return payload
         if self.fresh_inputs is None:
-            return {'status': 'blocked', 'season': 2026, 'error': 'Inputs are unavailable'}
+            return {'status': 'blocked', 'season': self.season, 'error': 'Inputs are unavailable'}
         return {
             'status': 'ready',
-            'season': 2026,
+            'season': self.season,
             'can_save_draft': self.can_save_draft,
             'coverage': self.fresh_inputs.coverage,
             'source_manifests': [
@@ -751,9 +782,9 @@ class DashboardService:
             payload = self.handle_board(request)
             revision = payload.pop('persistence')['revision']
         snapshot_dir = self.run_root / 'snapshots'
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        private_directory(snapshot_dir)
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-        profile_id = _safe_filename(str(payload['league_profile']['profile_id']))
+        profile_id = _sha256_json(payload['league_profile']['profile_id'])[:16]
         state_sha = _safe_filename(str(payload['provenance']['state_sha256']))
         destination = snapshot_dir / f'{stamp}-{profile_id}-{state_sha}.json'
         fd, temporary_name = tempfile.mkstemp(
@@ -763,25 +794,57 @@ class DashboardService:
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write('\n')
+                handle.flush()
+                os.fsync(handle.fileno())
             # Keep competing saves out between the final check and publication.
             with self._state_lock:
                 key = payload['league_profile']['profile_id']
-                self.checkpoint_root.mkdir(parents=True, exist_ok=True)
+                private_directory(self.checkpoint_root, allow_legacy=True)
                 lock_path = self._checkpoint_lock_path(self.profiles[key])
-                with lock_path.open('a+', encoding='utf-8') as lock_handle:
+                with _open_lock(lock_path) as lock_handle:
                     fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH)
                     self._request_profile({'profile_id': key, 'revision': revision})
-                    os.replace(temporary_name, destination)
+                    # Publish the board last. Only a complete export has this JSON file.
+                    supporting = destination.with_suffix('')
+                    supporting.mkdir(mode=0o700)
+                    _export_evidence(supporting, payload)
+                    os.link(temporary_name, destination)
         finally:
             if os.path.exists(temporary_name):
                 os.unlink(temporary_name)
         return destination
 
 
-def _dashboard_html() -> str:
+def _export_evidence(directory: Path, payload: Mapping[str, Any]) -> None:
+    state = payload['runtime_state']
+    players = {row['espn_id']: row for row in payload['decision_table']}
+    lines = [
+        f"{payload['league_profile']['league_name']} — {payload['season']} draft",
+        f"Generated {payload['generated_at']} ({payload['input_mode']})",
+        f"Current pick {payload['current_pick']} | Slot {state['draft_slot'] or 'unset'}",
+        f"My roster ({len(state['your_ids'])})",
+    ]
+    for player_id in state['your_ids']:
+        row = players[player_id]
+        lines.append(f"  {row['position']}  {row['name']}  (ID {player_id})")
+    lines.append(f"Recorded picks ({len(state['actions'])})")
+    for action in state['actions']:
+        player = players[action['player_id']]
+        lines.append(f"  {action['pick']}. {player['name']} ({action['player_id']}) — {action['disposition']}")
+    publish(directory / 'summary.txt', '\n'.join(lines) + '\n')
+    for name, data in (
+        ('diagnostics', payload['coverage_report']),
+        ('manifest', payload['provenance']),
+        ('replay', {'state': state, 'inputs_sha256': payload['provenance']['inputs_sha256'],
+                    'recommendation_sha256': _recommendation_digest(payload)}),
+    ):
+        publish(directory / f'{name}.json', json.dumps(data, indent=2, sort_keys=True) + '\n')
+
+
+def _dashboard_html(season: int = 2026) -> str:
     return r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FFBayes 2026 Draft War Room</title>
+<title>FFBayes __SEASON__ Draft War Room</title>
 <style>
 :root{color-scheme:dark;font-family:'Avenir Next','DM Sans',Inter,system-ui,-apple-system,sans-serif;--bg:#07111f;--panel:#0d192b;--panel-strong:#111f34;--line:#263b56;--muted:#8fa3ba;--text:#edf5ff;--accent:#55d6be;--accent-2:#65a7ff;--danger:#ff9b9b}*{box-sizing:border-box}body{margin:0;min-width:320px;background:radial-gradient(circle at 80% -10%,#183657 0,#0b1a2c 36%,var(--bg) 72%);color:var(--text)}main{max-width:1540px;margin:auto;padding:30px 34px 56px}h1,h2,h3{font-family:'Avenir Next','DM Sans',Inter,system-ui,sans-serif;margin:0 0 8px;letter-spacing:-.02em}h1{font-size:clamp(1.9rem,3vw,2.7rem)}h2{font-size:1.1rem}.muted{color:var(--muted)}.eyebrow{font-size:.7rem;letter-spacing:.13em;text-transform:uppercase;color:var(--accent);font-weight:700;margin:0 0 7px}.blocked{background:#451a1a;border:1px solid #ef4444;padding:16px;border-radius:12px}.app-header{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:24px}.app-header>div:first-child{max-width:780px}.app-header p.muted{margin:7px 0 0;font-size:.94rem}.clock-hero{min-width:210px;padding:15px 18px;border:1px solid #2b5770;border-radius:14px;background:linear-gradient(135deg,#0d2635,#10243d);box-shadow:0 12px 30px #02081266}.clock-hero strong{display:block;font-family:'Avenir Next','DM Sans',Inter,system-ui,sans-serif;font-size:1.9rem;line-height:1.1}.clock-hero span:last-child{display:block;margin-top:5px;font-size:.82rem}.panel{background:linear-gradient(160deg,#102039e8,#0b1729f2);border:1px solid var(--line);border-radius:14px;padding:18px;margin:0;box-shadow:0 10px 26px #0208122b}.control-panel{margin-bottom:18px}.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:end}.control{display:flex;flex-direction:column;gap:6px;font-size:.78rem;color:#b9c9db;font-weight:600}.control select,.control input{margin-top:0}.control:first-child{min-width:220px}.control:nth-child(2),.control:nth-child(3){min-width:145px}input,select,button{font:inherit;background:#0a1526;color:var(--text);border:1px solid #3a5270;border-radius:8px;padding:9px 11px;min-height:40px}input:focus,select:focus,button:focus{outline:2px solid #55d6be66;outline-offset:1px}button{cursor:pointer;font-weight:600;transition:border-color .15s,background .15s,transform .15s}button:hover{border-color:var(--accent-2);background:#142b45;transform:translateY(-1px)}#sync-clock,#recalculate{background:#165d61;border-color:#2cbba8}#sync-clock:hover,#recalculate:hover{background:#1c7b7b}#undo,#snapshot{background:#101c30}.toolbar-note{margin:12px 0 0}.status-line{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin:12px 0 0}.status-line #status{margin:0;font-size:.9rem}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:16px}.primary-grid{grid-template-columns:minmax(0,1.45fr) minmax(220px,.8fr) minmax(220px,.8fr)}.wide{grid-column:span 2}.feature{border-color:#2c6975;background:linear-gradient(145deg,#102d3a,#102039)}.metric{font-family:'Avenir Next','DM Sans',Inter,system-ui,sans-serif;font-size:clamp(1.45rem,2.5vw,2.05rem);font-weight:700;line-height:1.15;color:#fff}.recommendation-copy{max-width:650px;color:#c0d1e3;margin:9px 0 16px}.recommendation-label{font-size:.72rem;text-transform:uppercase;letter-spacing:.1em;color:var(--accent);font-weight:700}.panel-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.health-badge{display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border:1px solid #2c876e;background:#123d3b;color:#91f0d0;border-radius:999px;font-size:.75rem;font-weight:700;white-space:nowrap}.health-badge::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor}.health-badge.warn{border-color:#8f4c4c;background:#3b1e27;color:var(--danger)}.health-summary{margin:5px 0 0}.health-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:16px 0}.health-metric{padding:10px 11px;border:1px solid #29415d;border-radius:9px;background:#0b1729}.health-metric strong{display:block;color:#f5fbff;font-size:1.05rem}.health-metric span{display:block;color:var(--muted);font-size:.72rem;margin-top:3px}.source-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.source-chip{border:1px solid #35506f;border-radius:999px;padding:5px 9px;color:#c3d4e6;font-size:.72rem;background:#0a1728}.provenance-details{margin-top:14px;border-top:1px solid #243a55;padding-top:11px}.provenance-details summary{cursor:pointer;color:#99b6d3;font-size:.8rem}.provenance-details[open] summary{color:var(--accent)}pre{white-space:pre-wrap;overflow:auto;max-height:360px;margin:11px 0 0}.notice{color:#fbbf24}.good{color:#86efac}.warn{color:var(--danger)}.table-panel{margin-top:0}.table-heading{display:flex;align-items:baseline;justify-content:space-between;gap:16px}.table-wrap{overflow:auto;max-height:560px;margin-top:12px;border:1px solid #243a55;border-radius:10px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:9px 10px;border-bottom:1px solid #20344d;text-align:left;white-space:nowrap}th{position:sticky;top:0;background:#0d1d31;color:#a9c1d9;font-size:.72rem;letter-spacing:.05em;text-transform:uppercase;z-index:1}tbody tr:nth-child(even){background:#0b192b99}tbody tr:hover{background:#17324a}.status-taken{color:var(--danger)}.status-mine{color:#9cc4ff}.bar{height:7px;background:#1e3047;border-radius:6px;overflow:hidden;min-width:90px}.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent-2),var(--accent))}.pill{display:inline-block;border:1px solid #475569;border-radius:999px;padding:3px 8px;margin:2px;font-size:12px}.hidden{display:none}.list{display:grid;gap:8px}.list-item{padding:9px 10px;border:1px solid #29415d;border-radius:9px;background:#0b1729}.small{font-size:12px}.cliff{display:flex;align-items:center;gap:8px;margin:9px 0}.cliff strong{width:40px}.frontier{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}.frontier .list-item{background:#0d2035}#freshness-panel{align-self:start}@media(max-width:980px){main{padding:22px 18px 40px}.app-header{align-items:flex-start;flex-direction:column}.clock-hero{width:100%;min-width:0}.grid,.primary-grid{grid-template-columns:1fr}.wide{grid-column:auto}.health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:520px){.health-grid{grid-template-columns:1fr}.controls>*{width:100%}.control:first-child,.control:nth-child(2),.control:nth-child(3){min-width:0}.controls button{width:100%}}</style></head>
 <style>.full-panel{margin-bottom:16px}.analysis-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.analysis-heading .eyebrow{margin-bottom:6px}.legend{display:flex;flex-wrap:wrap;gap:10px 16px;color:#a9bfd5;font-size:.75rem;white-space:nowrap}.legend span{display:inline-flex;align-items:center;gap:6px}.legend-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--accent-2)}.legend-dot.vor,.rank-marker.model{background:var(--accent-2)}.legend-dot.survival,.rank-marker.market{background:var(--accent)}.legend-dot.regret{background:#f3a35c}.frontier-chart{margin-top:18px}.frontier-header,.frontier-row{display:grid;grid-template-columns:minmax(230px,1.3fr) repeat(3,minmax(180px,1fr));gap:16px;align-items:center}.frontier-header{padding:0 10px 8px;color:#8fa8c2;font-size:.68rem;letter-spacing:.09em;text-transform:uppercase}.frontier-row{padding:11px 10px;border-top:1px solid #203850}.frontier-row:hover{background:#112a3e}.frontier-player{min-width:0}.frontier-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700;color:#f5fbff}.frontier-subline{display:flex;align-items:center;gap:7px;margin-top:4px;color:var(--muted);font-size:.72rem}.metric-cell{min-width:0}.metric-caption{display:none}.metric-line{display:flex;align-items:center;gap:9px}.metric-track{height:9px;flex:1;min-width:60px;border-radius:99px;background:#1b3047;overflow:hidden}.metric-track i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4d8dff,#65a7ff)}.metric-track.survival i{background:linear-gradient(90deg,#36b79f,#65e0be)}.metric-track.regret i{background:linear-gradient(90deg,#c87745,#f3a35c)}.metric-track.unavailable{border:1px dashed #46627b;background:transparent}.metric-value{min-width:43px;text-align:right;color:#dce9f7;font-size:.78rem;font-variant-numeric:tabular-nums}.lane-badge{display:inline-flex;padding:3px 7px;border-radius:999px;border:1px solid #35516d;font-size:.67rem;color:#b9cee1}.lane-badge.pick-now{border-color:#3d7895;color:#a8d7ff;background:#123149}.lane-badge.wait{border-color:#397b70;color:#a4edda;background:#123633}.lane-badge.unavailable{border-color:#6c5360;color:#e6b5bd;background:#30212b}.cliff-chart{display:grid;grid-template-columns:repeat(6,minmax(130px,1fr));gap:10px;margin-top:16px}.cliff-card{padding:12px;border:1px solid #29445e;border-radius:10px;background:#0b192b}.cliff-card header{display:flex;justify-content:space-between;align-items:baseline;gap:8px}.cliff-card strong{font-size:1rem}.cliff-card header span{color:#91a9c0;font-size:.7rem}.cliff-bar{height:9px;margin:16px 0 10px;border-radius:99px;background:#1b3047;overflow:hidden}.cliff-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4d8dff,#55d6be)}.cliff-card footer{color:#a9bfd5;font-size:.72rem}.comparative-summary{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 3px}.summary-chip{padding:6px 10px;border:1px solid #29445e;border-radius:999px;background:#0b192b;color:#b9cee1;font-size:.74rem}.summary-chip strong{color:#f5fbff}.summary-chip.model{border-color:#38678c}.summary-chip.market{border-color:#397b70}.rank-axis{display:flex;justify-content:space-between;margin:17px 12px 5px 285px;color:#7f99b2;font-size:.67rem;text-transform:uppercase;letter-spacing:.06em}.comparative-chart{display:grid}.comparative-row{display:grid;grid-template-columns:minmax(230px,265px) minmax(0,1fr);gap:20px;align-items:center;padding:12px 10px;border-top:1px solid #203850}.comparative-row:hover{background:#112a3e}.comparative-player strong{display:block;color:#f5fbff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.comparative-player span{display:block;margin-top:5px;color:#a9bfd5;font-size:.73rem}.gap-badge{display:inline-block!important;width:max-content;margin-top:5px;padding:2px 6px;border-radius:999px;border:1px solid #3a607a;color:#abd7ff!important;font-size:.65rem!important}.gap-badge.market-early{border-color:#397b70;color:#a4edda!important}.rank-track{position:relative;height:24px;border-radius:8px;background:repeating-linear-gradient(90deg,#193048 0,#193048 1px,transparent 1px,transparent 10%);border-bottom:1px solid #36516b}.rank-marker{position:absolute;top:50%;width:12px;height:12px;border:2px solid #07111f;border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 0 2px #ffffff18}.rank-marker::after{content:attr(aria-label);position:absolute;top:16px;left:50%;transform:translateX(-50%);font-size:.63rem;color:#c1d4e6;white-space:nowrap}.rank-values{display:flex;gap:18px;margin-top:14px;color:#91a9c0;font-size:.72rem}.rank-values b{font-weight:700;color:#b9cee1}.rank-values .model-value b{color:#83b8ff}.rank-values .market-value b{color:#7de2c2}@media(max-width:980px){.frontier-header{display:none}.frontier-row{grid-template-columns:1fr;gap:8px}.metric-caption{display:block;margin-bottom:4px;color:#8fa8c2;font-size:.68rem;text-transform:uppercase;letter-spacing:.07em}.cliff-chart{grid-template-columns:repeat(3,minmax(130px,1fr))}.rank-axis{margin-left:220px}.comparative-row{grid-template-columns:minmax(180px,220px) minmax(0,1fr)}}@media(max-width:620px){.analysis-heading{display:block}.legend{margin-top:12px}.cliff-chart{grid-template-columns:repeat(2,minmax(130px,1fr))}.rank-axis{margin-left:0}.comparative-row{grid-template-columns:1fr;gap:8px}.rank-values{margin-top:12px}}</style>
@@ -945,11 +1008,11 @@ summary:hover{color:#fff}
 <section id="ready" class="hidden">
 <div class="control-panel">
   <header class="app-header">
-    <div class="wordmark"><h1>FF<span>Bayes</span></h1><span class="year">2026</span></div>
+    <div class="wordmark"><h1>FF<span>Bayes</span></h1><span class="year">__SEASON__</span></div>
     <select id="league" aria-label="League"></select>
     <button id="settings-toggle" aria-controls="settings-panel" aria-expanded="false">League &amp; clock</button>
   </header>
-  <p id="preview-note" class="notice" hidden>Read-only preview. Restart with <code>--save-input-snapshot</code> to record a draft.</p>
+  <p id="preview-note" class="notice" hidden>Read-only preview. Restart with <code>--record</code>, <code>--save-input-snapshot</code> to record a draft.</p>
   <div id="settings-panel" hidden>
     <div class="controls">
       <label>Draft slot<input id="draft-slot" type="number" inputmode="numeric" min="1"></label>
@@ -1054,7 +1117,7 @@ async function post(path,body){const response=await fetch(path,{method:'POST',he
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
 function item(row,extra){const node=document.createElement('div');node.className='list-item';node.textContent=row.name+' · '+row.position+' · score '+fmt(row.vor??row.contextual_score)+' · '+(extra||row.recommendation);return node;}
 function metric(label,value){const node=document.createElement('div');node.className='health-metric';const strong=document.createElement('strong');strong.textContent=value;const text=document.createElement('span');text.textContent=label;node.append(strong,text);return node;}
-function renderHealth(){const report=currentPayload.coverage_report||{};const provenance=currentPayload.provenance||{};const rows=Number(report.rows||currentPayload.decision_table?.length||0);const market=report.market_coverage==null?'—':fmt(Number(report.market_coverage)*100,0)+'%';const projectionCounts=Object.values(report.projection_counts||{}).map(Number);const projectionRows=projectionCounts.length?projectionCounts.reduce((a,b)=>a+b,0):rows;const date=currentPayload.generated_at?new Date(currentPayload.generated_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'—';$('freshness').textContent=(currentPayload.input_mode==='offline'?'Offline replay · ':'Fresh ')+rows+'-player board · generated '+date+' · season '+esc(report.season||'2026');const passed=report.status==='passed';$('freshness-status').textContent=passed?'Validated':'Blocked';$('freshness-status').className='health-badge '+(passed?'':'warn');const metrics=$('freshness-metrics');metrics.replaceChildren(metric('Validated players',rows),metric('Market / ADP coverage',market),metric('Projected player rows',projectionRows),metric('Source season',report.season||'—'));const sources=$('source-list');sources.replaceChildren();const manifests=provenance.source_manifests||[];const defaults=['Player pool','Roster status'];for(const [index,manifest] of manifests.entries()){const chip=document.createElement('span');chip.className='source-chip';const name=String(manifest.source||defaults[index]||'Public input').replaceAll('_',' ');chip.textContent=name+(manifest.cache_mode?' · '+manifest.cache_mode:'');sources.appendChild(chip);}if(!manifests.length){const chip=document.createElement('span');chip.className='source-chip';chip.textContent='Public inputs';sources.appendChild(chip);}$('provenance').textContent=JSON.stringify(provenance,null,2);}
+function renderHealth(){const report=currentPayload.coverage_report||{};const provenance=currentPayload.provenance||{};const rows=Number(report.rows||currentPayload.decision_table?.length||0);const market=report.market_coverage==null?'—':fmt(Number(report.market_coverage)*100,0)+'%';const projectionCounts=Object.values(report.projection_counts||{}).map(Number);const projectionRows=projectionCounts.length?projectionCounts.reduce((a,b)=>a+b,0):rows;const date=currentPayload.generated_at?new Date(currentPayload.generated_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'—';$('freshness').textContent=(currentPayload.input_mode==='offline'?'Offline replay · ':'Fresh ')+rows+'-player board · generated '+date+' · season '+esc(report.season||'__SEASON__');const passed=report.status==='passed';$('freshness-status').textContent=passed?'Validated':'Blocked';$('freshness-status').className='health-badge '+(passed?'':'warn');const metrics=$('freshness-metrics');metrics.replaceChildren(metric('Validated players',rows),metric('Market / ADP coverage',market),metric('Projected player rows',projectionRows),metric('Source season',report.season||'—'));const sources=$('source-list');sources.replaceChildren();const manifests=provenance.source_manifests||[];const defaults=['Player pool','Roster status'];for(const [index,manifest] of manifests.entries()){const chip=document.createElement('span');chip.className='source-chip';const name=String(manifest.source||defaults[index]||'Public input').replaceAll('_',' ');chip.textContent=name+(manifest.cache_mode?' · '+manifest.cache_mode:'');sources.appendChild(chip);}if(!manifests.length){const chip=document.createElement('span');chip.className='source-chip';chip.textContent='Public inputs';sources.appendChild(chip);}$('provenance').textContent=JSON.stringify(provenance,null,2);}
 function timingLabel(){
   return {slot_required:'Draft slot required', last_turn:'Your last turn',
     no_later_pick:'No later pick', draft_complete:'Draft complete', active:'Unavailable'}[currentPayload.timing_status];
@@ -1397,7 +1460,7 @@ $('board').addEventListener('click',event=>{
   perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
 });
 (async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
-</script></body></html>"""
+</script></body></html>""".replace('__SEASON__', str(season))
 
 
 def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTTPServer:
@@ -1417,7 +1480,7 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == '/':
-                self._send(200, _dashboard_html(), 'text/html')
+                self._send(200, _dashboard_html(service.season), 'text/html')
             elif self.path == '/api/status':
                 self._send(200, service.status_payload())
             elif self.path == '/api/leagues':
@@ -1464,7 +1527,7 @@ def serve_dashboard(
     address = server.server_address
     host = address[0].decode() if isinstance(address[0], bytes) else address[0]
     url = f'http://{host}:{address[1]}/'
-    print(url)
+    print(url, flush=True)
     if open_browser:
         webbrowser.open(url)
     try:
@@ -1528,7 +1591,7 @@ def _source_failure_details(exc: Exception) -> dict[str, Any]:
         }
     if isinstance(exc, SemanticInputError):
         return {
-            'source': '2026 public player, projection, ADP, or roster inputs',
+            'source': 'Current-season public player, projection, ADP, or roster inputs',
             'failure_mode': str(exc),
             'transience': 'unknown; source content is semantically inadequate',
             'pipeline_dependencies': [
@@ -1539,7 +1602,7 @@ def _source_failure_details(exc: Exception) -> dict[str, Any]:
             'alternate_source': 'none used; silent fallback is prohibited',
         }
     return {
-        'source': '2026 dashboard input orchestration',
+        'source': 'Dashboard input orchestration',
         'failure_mode': f'{type(exc).__name__}: {exc}',
         'transience': 'unknown; manual diagnosis required',
         'pipeline_dependencies': [
@@ -1553,14 +1616,26 @@ def _source_failure_details(exc: Exception) -> dict[str, Any]:
     }
 
 
+def _require_private_file(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise DashboardBlockedError(f'Missing or unsafe file {path}')
+    private_directory(path.parent)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise DashboardBlockedError(f'Use an owner-only file (mode 600): {path}')
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description='Start the local 2026 draft dashboard.')
+    parser = argparse.ArgumentParser(description='Start the local draft dashboard.')
     parser.add_argument('--year', type=int, required=True)
+    parser.add_argument('--project-root', type=Path, help='Data directory (required for installed wheels)')
     parser.add_argument('--profile', action='append', type=Path)
     parser.add_argument('--output-root', type=Path)
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--no-browser', action='store_true')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--record', action='store_true', help='Start a new draft with private replay inputs')
+    mode.add_argument('--resume', action='store_true', help='Verify and reopen the recorded draft offline')
     mode.add_argument('--input-snapshot', type=Path, help='Use this local input snapshot offline')
     mode.add_argument('--fresh', action='store_true', help='Explicitly fetch inputs for a new draft')
     parser.add_argument(
@@ -1574,15 +1649,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.input_snapshot is not None and args.save_input_snapshot is not None:
         parser.error('--save-input-snapshot requires a fresh run')
-    if args.year != 2026:
-        print(json.dumps({'status': 'blocked', 'error': 'Only --year 2026 is supported'}))
-        return 2
-    profile_paths = tuple(args.profile or default_profile_paths())
+    automatic = args.record or args.resume
+    if automatic and args.save_input_snapshot:
+        parser.error('Choose either automatic or explicit input storage')
+    if args.year not in SUPPORTED_SEASONS:
+        parser.error(f'Expected one of {SUPPORTED_SEASONS}')
+    try:
+        root = project_directory(args.project_root, PROJECT_ROOT)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    profile_paths = tuple(args.profile or default_profile_paths(root, args.year))
     profiles, profile_error = _load_profiles(profile_paths)
+    if not profiles:
+        parser.error(profile_error or 'No league profiles configured')
+    checkpoint_root = root / 'runtime' / 'draft_state'
+    output_root = (
+        args.output_root.absolute() / str(args.year) if args.output_root
+        else root / 'runtime' / 'exports' / f'dashboard_{args.year}'
+    )
+    if automatic:
+        identity = _sha256_json(sorted(profile.profile_id for profile in profiles))
+        package = root / 'runtime' / 'draft_inputs' / str(args.year) / f'{identity}.json'
+        if args.record:
+            args.save_input_snapshot = package
+        else:
+            args.input_snapshot = package
     blocked_error = profile_error
     blocked_details: dict[str, Any] = {}
     fresh_inputs: FreshInputs | None = None
-    checkpoint_root = PROJECT_ROOT / 'runtime' / 'draft_state'
     revision = 'unknown'
     if blocked_error is None:
         mismatched_profiles = [
@@ -1607,10 +1701,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         else:
             try:
-                revision = _git_revision(PROJECT_ROOT, require_clean=True)
+                revision = _git_revision(root, require_clean=True)
+                if automatic:
+                    check_directory(package.parent)
+                    for profile in profiles:
+                        checkpoint = _resolve_checkpoint_path(checkpoint_root, profile)
+                        if args.record and checkpoint.exists():
+                            raise DashboardBlockedError(f'Saved draft at {checkpoint}. Use --resume.')
+                        if args.resume:
+                            _require_private_file(checkpoint)
+                    if args.record:
+                        private_directory(package.parent)
+                        private_directory(checkpoint_root)
+                    else:
+                        _require_private_file(package)
+                if args.input_snapshot or args.save_input_snapshot:
+                    private_directory(output_root)
+                if args.save_input_snapshot:
+                    check_directory(args.save_input_snapshot.parent)
+                    if args.save_input_snapshot.resolve().is_relative_to(checkpoint_root.resolve()):
+                        raise DashboardBlockedError('Keep source snapshots outside the checkpoint directory')
+                if args.save_input_snapshot and args.save_input_snapshot.is_symlink():
+                    raise DashboardBlockedError(f'Cannot save to symbolic link {args.save_input_snapshot}')
                 if args.save_input_snapshot is not None and args.save_input_snapshot.exists():
                     raise DashboardBlockedError('Input snapshot file already exists. Choose a new file.')
                 if args.input_snapshot is not None:
+                    if not args.input_snapshot.is_file() or args.input_snapshot.is_symlink():
+                        raise DashboardBlockedError(f'Expected a regular input file: {args.input_snapshot}')
                     fresh_inputs = load_input_snapshot(args.input_snapshot, args.year)
                 elif not args.fresh and any(
                     (path := _resolve_checkpoint_path(checkpoint_root, profile)).exists()
@@ -1618,7 +1735,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for profile in profiles
                 ):
                     raise DashboardBlockedError(
-                        'A saved draft exists. Use --input-snapshot to resume offline '
+                        'A saved draft exists. Use --resume or --input-snapshot to resume offline '
                         'or --fresh to fetch inputs for a new draft.'
                     )
                 else:
@@ -1651,16 +1768,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     }
                 if blocked_error is None and args.save_input_snapshot is not None:
                     try:
-                        save_input_snapshot(args.save_input_snapshot, fresh_inputs, args.year)
+                        fresh_inputs = save_input_snapshot(args.save_input_snapshot, fresh_inputs, args.year)
                     except (OSError, ValueError, SemanticInputError) as exc:
                         blocked_error = f'Could not save local input snapshot: {exc}'
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    output_root = args.output_root or PROJECT_ROOT / 'runtime' / 'runs' / 'dashboard_2026'
-    run_root = output_root / timestamp
+    run_root = output_root / f'{timestamp}-{uuid4().hex}'
     service = DashboardService(
         fresh_inputs,
         profiles if profile_error is None else [],
-        project_root=PROJECT_ROOT,
+        project_root=root,
+        season=args.year,
+        snapshot_path=args.input_snapshot or args.save_input_snapshot,
         run_root=run_root,
         code_revision=revision,
         offline=args.input_snapshot is not None,
@@ -1669,6 +1787,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         blocked_error=blocked_error,
         blocked_details=blocked_details,
     )
+    if automatic:
+        try:
+            if blocked_error:
+                raise DashboardBlockedError(blocked_error)
+            for profile in profiles:
+                key = profile.profile_id
+                payload = service.handle_board({'profile_id': key})
+                expected = 'new' if args.record else 'recovered'
+                if payload['persistence']['status'] != expected:
+                    raise DashboardBlockedError(f'Expected {expected} state for {key}')
+                if args.record:
+                    service._write_checkpoint(profile, service._state[key], payload)
+        except (DashboardBlockedError, OSError, ValueError) as exc:
+            print(f'Blocked: {exc}. Inputs: {package}. Drafts: {checkpoint_root}. '
+                  'Restore the matching inputs, profile, code and checkpoints before --resume. '
+                  'Back up interrupted recordings before starting again.')
+            return 2
+        operation = 'Recording' if args.record else 'Resuming offline'
+        print(f'{operation}: {package}')
+    if service.can_save_draft:
+        print(f'Draft state: {checkpoint_root}. Private exports: {run_root}')
     return serve_dashboard(service, port=args.port, open_browser=not args.no_browser)
 
 

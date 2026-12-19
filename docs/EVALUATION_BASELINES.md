@@ -47,8 +47,10 @@ The input file is JSON with this shape:
 }
 ```
 
-Run these commands from the project root. Use a new output filename if the
-example file already exists. For a comparison using your own dated inputs,
+Run these commands from the project root. Choose a new output filename.
+Publication requires a filesystem supporting hard links. An existing name,
+including an alias of the input or a competing result, blocks publication.
+After interruption check for the final file before retrying. For a comparison using your own dated inputs,
 save the completed JSON as `runtime/evaluation/example.json` first.
 
 ```bash
