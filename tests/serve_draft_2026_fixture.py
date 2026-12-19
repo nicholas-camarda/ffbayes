@@ -34,9 +34,10 @@ checkpoints = Path(shared) if shared else Path(tempfile.mkdtemp(prefix='ffbayes-
 preview = os.environ.get('FFBAYES_FIXTURE_PREVIEW') == '1'
 if not preview and not shared:
     (checkpoints / _checkpoint_filename(_profile('recovery', 1))).write_text('{bad', encoding='utf-8')
+reuse_port = os.environ.get('FFBAYES_REUSE_PORT')
 service = DashboardService(
     inputs,
-    [
+    [replace(_profile('demo', 2), league_name='Regular draft')] if reuse_port else [
         replace(_profile('bill', 2), league_name='Twin <draft>' if shared else 'Practice league'),
         replace(_profile('family', 1), league_name='Twin <draft>' if shared else 'Second league'),
         replace(_profile('recovery', 1), league_name='family · Twin <draft>' if shared else 'Draft recovery'),
@@ -47,7 +48,7 @@ service = DashboardService(
     can_save_draft=not preview,
     checkpoint_root=checkpoints,
 )
-server = create_http_server(service, 0)
+server = create_http_server(service, int(reuse_port or 0))
 print(f'PORT={server.server_address[1]}', flush=True)
 try:
     server.serve_forever()

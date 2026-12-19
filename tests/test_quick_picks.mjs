@@ -124,7 +124,7 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   const committed = await page.locator('#last-action').textContent();
   assert.match(committed, /#3/);
   await page.route('**/api/action',route=>route.fulfill({
-    status:409, json:{error:'Stale draft revision. Reload the board.'},
+    status:409, headers:{'X-FFBayes-Mode':'regular'}, json:{error:'Stale draft revision. Reload the board.'},
   }),{times:1});
   await page.locator('#board [data-owned=available]').last().locator('[data-action=mine]').click();
   await page.locator('#status').filter({hasText:'Stale draft revision'}).waitFor();

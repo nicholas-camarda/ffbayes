@@ -1147,7 +1147,27 @@ function rememberedLeague(){if(demo)return null;try{return localStorage.getItem(
 function rememberLeague(profileId){if(demo)return;try{localStorage.setItem('ffbayes-profile',profileId)}catch(_){} }
 function setSettings(force=false){const league=selectedLeague();if(!league)return;$('draft-slot').max=league.team_count;$('current-pick').max=league.team_count*(Object.values(league.roster_slots).reduce((a,b)=>a+b,0)+league.bench_slots)+1;$('league-settings').textContent=league.label+' · '+league.team_count+' teams · '+league.draft_format+' · '+league.scoring_label+' · FLEX '+league.roster_slots.FLEX+' · bench '+league.bench_slots+' · IR '+league.ir_slots;if(currentPayload&&(force||!clockDirty)){$('draft-slot').value=currentPayload.runtime_state.draft_slot??'';$('current-pick').value=currentPayload.current_pick??1;}}
 function requestClock(){return{profile_id:$('league').value,draft_slot:$('draft-slot').value===''?null:Number($('draft-slot').value),current_pick:Number($('current-pick').value||1)};}
-async function post(path,body){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error||'Request failed'),{conflict:response.status===409});return data;}
+const dashboardMode=demo?'demo':'regular';
+class ModeMismatch extends Error {
+  constructor(){super('Dashboard mode changed. Reload the page and check the league before continuing.');}
+}
+async function request(path,body){
+  const headers={'X-FFBayes-Mode':dashboardMode};
+  const options={headers,cache:'no-store'};
+  if(body){
+    headers['Content-Type']='application/json';
+    options.method='POST';
+    options.body=JSON.stringify(body);
+  }
+  const response=await fetch(path,options);
+  // Check before handling even a conflict. Reopen can otherwise adopt another mode's revision.
+  if(response.headers.get('X-FFBayes-Mode')!==dashboardMode)throw new ModeMismatch();
+  const data=await response.json();
+  if(!response.ok)throw Object.assign(new Error(data.error||'Request failed'),{conflict:response.status===409});
+  if((path==='/api/board'||path==='/api/action') &&
+      !(demo?data.input_mode==='demo':['fresh','offline'].includes(data.input_mode)))throw new ModeMismatch();
+  return data;
+}
 function cell(value){const node=document.createElement('td');node.textContent=esc(value);return node;}
 function item(row,extra){const node=document.createElement('div');node.className='list-item';node.textContent=row.name+' · '+row.position+' · score '+fmt(row.vor??row.contextual_score)+' · '+(extra||row.recommendation);return node;}
 function metric(label,value){const node=document.createElement('div');node.className='health-metric';const strong=document.createElement('strong');strong.textContent=value;const text=document.createElement('span');text.textContent=label;node.append(strong,text);return node;}
@@ -1386,7 +1406,7 @@ function showLeagueState(){
   $('new-draft').disabled=!canSaveDraft || !$('reopen').hidden || (!loaded && !selectedLeague().persistence.can_reset);
 }
 async function submit(path, body){
-  if(pending)return;
+  if(pending || !$('blocked').classList.contains('hidden'))return;
   const read=path==='/api/board' && !('current_pick' in body || 'draft_slot' in body);
   if(!read){
     if(!currentPayload && body.action?.type!=='reset'){
@@ -1413,7 +1433,7 @@ async function submit(path, body){
   for(const control of controls)control.disabled=true;
   $('ready').setAttribute('aria-busy','true');
   try{
-    const result=await post(path, body);
+    const result=await request(path, body);
     if(path==='/api/snapshot'){
       $('status').className='toolbar-note';
       $('status').textContent='Snapshot written to '+result.path;
@@ -1429,6 +1449,13 @@ async function submit(path, body){
     }
 
   }catch(error){
+    if(error instanceof ModeMismatch){
+      canSaveDraft=false;
+      $('reopen').hidden=true;
+      clearBoard();
+      showBlocked(error.message);
+      return;
+    }
     if(currentPayload && path==='/api/board' && !read){
       clockDirty=false;
       setSettings(true);
@@ -1504,7 +1531,7 @@ $('board').addEventListener('click',event=>{
   const type=button.dataset.type;
   perform({type:type==='queue'?'queue':'record',player_id:Number(button.dataset.id),disposition:type==='mine'?'mine':'taken'});
 });
-(async()=>{try{const status=await(await fetch('/api/status')).json();if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await(await fetch('/api/leagues')).json()).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
+(async()=>{try{const status=await request('/api/status');if(status.status!=='ready'){showBlocked(status.error||'source validation failed');return;}canSaveDraft=status.can_save_draft===true;$('preview-note').hidden=canSaveDraft;if(!canSaveDraft)$('search-help').textContent='Press / to search the player board.';leagues=(await request('/api/leagues')).leagues||[];if(!leagues.length){showBlocked('no league profiles are available');return;}labelLeagues();const preferred=rememberedLeague();for(const league of leagues){const option=document.createElement('option');option.value=league.profile_id;option.textContent=league.label;option.selected=preferred===league.profile_id;$('league').appendChild(option);}if(!preferred||!leagues.some(league=>league.profile_id===preferred))$('league').value=leagues[0].profile_id;$('ready').classList.remove('hidden');await loadLeague();}catch(error){showBlocked(error instanceof Error?error.message:String(error));}})();
 </script></body></html>""".replace('__SEASON__', str(season)).replace('__DEMO__', json.dumps(demo)).replace(
         '__DEMO_NOTICE__',
         '<p class="notice">Synthetic demo · Ctrl+C in the terminal clears picks and exports.</p>'
@@ -1514,6 +1541,8 @@ $('board').addEventListener('click',event=>{
 
 def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTTPServer:
     """Create a loopback-only HTTP server for the dashboard service."""
+
+    mode = 'demo' if service.demo else 'regular'
 
     class Handler(BaseHTTPRequestHandler):
         # Bound idle browser connections while demo shutdown waits for active writes.
@@ -1525,14 +1554,27 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
             else:
                 body = str(value).encode('utf-8')
             self.send_response(status)
+            self.send_header('X-FFBayes-Mode', mode)
+            self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Type', f'{content_type}; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _reject_mode_change(self) -> bool:
+            # Tabs can outlive a server and reconnect to a reused port. Older
+            # browser POSTs have an Origin but no mode. Direct clients omit both.
+            page_mode = self.headers.get('X-FFBayes-Mode')
+            if (page_mode is not None or 'Origin' in self.headers) and page_mode != mode:
+                self._send(409, {'error': 'Dashboard mode changed. Reload the page.'})
+                return True
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path == '/':
                 self._send(200, _dashboard_html(service.season, demo=service.demo), 'text/html')
+            elif self._reject_mode_change():
+                return
             elif self.path == '/api/status':
                 self._send(200, service.status_payload())
             elif self.path == '/api/leagues':
@@ -1547,6 +1589,8 @@ def create_http_server(service: DashboardService, port: int = 0) -> ThreadingHTT
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 request = json.loads(self.rfile.read(length))
+                if self._reject_mode_change():
+                    return
                 if not isinstance(request, dict):
                     raise DashboardRequestError('Request body must be a JSON object')
                 read_only = self.path == '/api/board' and not {'current_pick', 'draft_slot'}.intersection(request)
