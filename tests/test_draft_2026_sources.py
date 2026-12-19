@@ -179,7 +179,7 @@ def test_reconciliation_accepts_nflverse_arizona_alias_for_espn_team_id_22() -> 
 def test_projection_coverage_fails_closed_for_truncated_pool() -> None:
     frame = pd.DataFrame(
         {
-            'espn_id': list(range(40)),
+            'espn_id': list(range(1, 41)),
             'name': [f'Player {i}' for i in range(40)],
             'position': ['QB'] * 10 + ['RB'] * 10 + ['WR'] * 10 + ['TE'] * 10,
             'projected_points': [200.0] * 40,
@@ -212,7 +212,7 @@ def test_adp_coverage_fails_closed_without_neutral_substitution() -> None:
     )
     frame = pd.DataFrame(
         {
-            'espn_id': list(range(6)),
+            'espn_id': list(range(1, 7)),
             'name': list('ABCDEF'),
             'position': ['QB', 'RB', 'WR', 'TE', 'K', 'DST'],
             'projected_points': [200, 190, 180, 170, 160, 150],
@@ -253,3 +253,146 @@ def test_coverage_rejects_missing_stable_player_identity() -> None:
         validate_source_coverage(
             frame, 2026, requirements, as_of=pd.Timestamp('2026-08-22', tz='UTC')
         )
+
+
+def _market_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            'espn_id': [1, 2, -16003],
+            'name': ['A', 'B', 'C'],
+            'position': ['QB', 'WR', 'DST'],
+            'projected_points': [100.0, 80.0, 0.0],
+            'projection_season': [2026] * 3,
+            'eligibility_status': ['current'] * 3,
+            'market_rank_ppr': [1, 2, 3],
+            'adp': [10.0, 10.0, 30.0],
+            'adp_updated_at': ['2026-08-22T12:00:00Z'] * 3,
+        }
+    )
+
+
+def _validate_market(frame: pd.DataFrame) -> dict:
+    return validate_source_coverage(
+        frame,
+        2026,
+        CoverageRequirements(
+            {'QB': 1, 'WR': 1, 'DST': 1}, {'QB': 1, 'WR': 1, 'DST': 1}, 1, 1, 7
+        ),
+        as_of=pd.Timestamp('2026-08-22T12:00:00Z'),
+    )
+
+
+@pytest.mark.parametrize(
+    ('column', 'bad', 'error'),
+    [
+        ('adp', float('inf'), 'ADP'),
+        ('adp', float('nan'), 'ADP'),
+        ('adp', 0, 'ADP'),
+        ('adp', -1, 'ADP'),
+        ('adp', True, 'ADP'),
+        ('adp_updated_at', '2026-08-22T12:00:01Z', 'future'),
+        ('adp_updated_at', '2026-08-15T11:59:59Z', 'stale'),
+        ('adp_updated_at', 'bad', 'timestamps'),
+        ('espn_id', 0, 'espn_id'),
+        ('espn_id', -2.5, 'espn_id'),
+        ('espn_id', float('inf'), 'espn_id'),
+        ('espn_id', True, 'espn_id'),
+        ('espn_id', '1', 'espn_id'),
+        ('projected_points', float('inf'), 'Projection'),
+        ('projected_points', True, 'Projection'),
+    ],
+)
+def test_coverage_checks_eligible_rows_beyond_top_market_slice(
+    column, bad, error
+) -> None:
+    frame = _market_frame()
+    frame[column] = frame[column].astype(object)
+    frame.at[2, column] = bad
+    with pytest.raises(SemanticInputError, match=error):
+        _validate_market(frame)
+
+
+def test_source_rejects_flat_adp_but_accepts_partial_ties_and_signed_defenses() -> None:
+    frame = _market_frame()
+    assert _validate_market(frame)['status'] == 'passed'
+    frame['adp'] = 10.0
+    with pytest.raises(SemanticInputError, match='flat'):
+        _validate_market(frame)
+
+
+@pytest.mark.parametrize('bad_id', [True, 3.5, 0])
+def test_payload_validates_identity_before_coercion(bad_id) -> None:
+    with pytest.raises(SemanticInputError, match='espn_id'):
+        parse_espn_player_payload(
+            {'players': [_entry(bad_id, 'Bad Identity', 1)]}, 2026
+        )
+
+
+@pytest.mark.parametrize('kind', ['season', 'empty season', 'week', 'fractional week'])
+def test_payload_rejects_ambiguous_or_malformed_projections(kind) -> None:
+    player = _entry(1, 'Player One', 1)
+    other = _entry(2, 'Player Two', 1)
+    stats = player['player']['stats']
+    season = stats[0]
+    if kind == 'season':
+        stats.append(dict(season))
+    elif kind == 'empty season':
+        season['stats'] = {}
+    else:
+        week = {**season, 'statSplitTypeId': 1, 'scoringPeriodId': 1}
+        stats.extend(
+            [week, {**week, 'scoringPeriodId': 1.5 if kind == 'fractional week' else 1}]
+        )
+    with pytest.raises(SemanticInputError, match='[Pp]rojection'):
+        parse_espn_player_payload({'players': [player, other]}, 2026)
+
+
+def test_payload_keeps_week_labels_bound_to_sorted_sparse_projection_records() -> None:
+    entry = _entry(-16001, 'Defense', 16)
+    stats = entry['player']['stats']
+    stats[0]['stats'] = {'80': 0}
+    stats[0]['appliedTotal'] = 0
+    for period, value in [(3, 4), (1, 0)]:
+        stats.append(
+            {
+                **stats[0],
+                'statSplitTypeId': 1,
+                'scoringPeriodId': period,
+                'stats': {'80': value},
+            }
+        )
+    parsed = parse_espn_player_payload({'players': [entry]}, 2026).iloc[0]
+    assert parsed['espn_id'] == -16001
+    assert parsed['projection_stats'] == {'80': 0}
+    assert parsed['weekly_projection_periods'] == [1, 3]
+    assert parsed['weekly_projection_stats'] == [{'80': 0}, {'80': 4}]
+
+
+def test_flat_adp_is_rejected_at_production_position_depth() -> None:
+    production = CoverageRequirements.production()
+    rows = []
+    for position, count in production.minimum_players.items():
+        for _ in range(count):
+            player_id = len(rows) + 1
+            rows.append(
+                {
+                    'espn_id': -player_id if position == 'DST' else player_id,
+                    'name': f'Player {player_id}',
+                    'position': position,
+                    'projection_season': 2026,
+                    'projected_points_standard': 0,
+                    'eligibility_status': 'current',
+                    'adp': 100,
+                    'adp_updated_at': '2026-08-22T12:00:00Z',
+                }
+            )
+    frame = pd.DataFrame(rows)
+    as_of = pd.Timestamp('2026-08-22T12:00:00Z')
+    with pytest.raises(SemanticInputError, match='flat'):
+        validate_source_coverage(frame, 2026, production, as_of=as_of)
+    frame.at[0, 'adp'] = 99
+    report = validate_source_coverage(frame, 2026, production, as_of=as_of)
+    assert report['position_counts'] == dict(production.minimum_players)
+    assert report['projection_counts'] == dict(production.minimum_projections)
+    assert report['market_top_n'] == 200
+    assert report['market_coverage'] == 1

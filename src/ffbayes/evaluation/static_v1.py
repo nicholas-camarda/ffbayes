@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from ffbayes.draft_2026.league import LeagueProfile
-from ffbayes.draft_2026.sources import SemanticInputError
+from ffbayes.draft_2026.sources import SemanticInputError, verified_weekly_projections
 
 VALUED_POSITIONS = ('QB', 'RB', 'WR', 'TE', 'DST', 'K')
 
@@ -47,16 +47,11 @@ def score_projections(players: pd.DataFrame, profile: LeagueProfile) -> pd.DataF
         axis=1,
     )
     if profile.bonuses:
-        if 'weekly_projection_stats' not in frame:
-            raise SemanticInputError(
-                'Weekly projection stats are required for configured bonuses'
-            )
+        weeks_by_player = verified_weekly_projections(
+            frame, profile.expected_weekly_periods
+        )
 
-        def bonus_points(weeks: object) -> float:
-            if not isinstance(weeks, list) or not weeks:
-                raise SemanticInputError(
-                    'Weekly projection coverage is missing for configured bonuses'
-                )
+        def bonus_points(weeks: list[dict[str, float]]) -> float:
             total = 0.0
             for week in weeks:
                 for bonus in profile.bonuses:
@@ -64,7 +59,7 @@ def score_projections(players: pd.DataFrame, profile: LeagueProfile) -> pd.DataF
                         total += bonus['points']
             return total
 
-        frame['projected_points'] += frame['weekly_projection_stats'].map(bonus_points)
+        frame['projected_points'] += weeks_by_player.map(bonus_points)
     points = pd.to_numeric(frame['projected_points'], errors='coerce')
     if points.isna().any() or (~np.isfinite(points)).any() or (points < 0).any():
         raise SemanticInputError('League scoring produced invalid projected points')

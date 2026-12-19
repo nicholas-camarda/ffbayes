@@ -9,21 +9,26 @@ import numpy as np
 import pandas as pd
 
 from ffbayes.draft_2026.decision.roster_value import calculate_marginal_roster_value
-from ffbayes.draft_2026.league import LeagueProfile
-from ffbayes.draft_2026.sources import SemanticInputError
+from ffbayes.draft_2026.league import PLAYER_POSITIONS, LeagueProfile
+from ffbayes.draft_2026.sources import (
+    SemanticInputError,
+    projection_stats,
+    validated_adp,
+    validated_player_ids,
+    verified_weekly_projections,
+)
 
-VALUED_POSITIONS = ('QB', 'RB', 'WR', 'TE', 'DST', 'K')
+VALUED_POSITIONS = PLAYER_POSITIONS
 
 
 def _score_stats(
     stats: object, scoring_items: dict[str, float], position_overrides: dict[str, float]
 ) -> float:
-    if not isinstance(stats, dict):
-        return float('nan')
+    values = projection_stats(stats, 'Projection')
     effective_items = {**scoring_items, **position_overrides}
     return float(
         sum(
-            float(stats.get(stat_id, 0.0)) * points
+            values.get(stat_id, 0.0) * points
             for stat_id, points in effective_items.items()
         )
     )
@@ -33,6 +38,13 @@ def score_projections(players: pd.DataFrame, profile: LeagueProfile) -> pd.DataF
     """Apply the complete configured scoring surface to raw projected stats."""
     if 'projection_stats' not in players:
         raise SemanticInputError('Projection stats are required for league scoring')
+    if (
+        'position' not in players
+        or not players['position'].isin(PLAYER_POSITIONS).all()
+    ):
+        raise SemanticInputError(
+            'Projection records require supported player positions'
+        )
     frame = players.copy()
     frame['projected_points'] = frame.apply(
         lambda row: _score_stats(
@@ -43,16 +55,11 @@ def score_projections(players: pd.DataFrame, profile: LeagueProfile) -> pd.DataF
         axis=1,
     )
     if profile.bonuses:
-        if 'weekly_projection_stats' not in frame:
-            raise SemanticInputError(
-                'Weekly projection stats are required for configured bonuses'
-            )
+        weeks_by_player = verified_weekly_projections(
+            frame, profile.expected_weekly_periods
+        )
 
-        def bonus_points(weeks: object) -> float:
-            if not isinstance(weeks, list) or not weeks:
-                raise SemanticInputError(
-                    'Weekly projection coverage is missing for configured bonuses'
-                )
+        def bonus_points(weeks: list[dict[str, float]]) -> float:
             total = 0.0
             for week in weeks:
                 for bonus in profile.bonuses:
@@ -60,7 +67,7 @@ def score_projections(players: pd.DataFrame, profile: LeagueProfile) -> pd.DataF
                         total += bonus['points']
             return total
 
-        frame['projected_points'] += frame['weekly_projection_stats'].map(bonus_points)
+        frame['projected_points'] += weeks_by_player.map(bonus_points)
     points = pd.to_numeric(frame['projected_points'], errors='coerce')
     if points.isna().any() or (~np.isfinite(points)).any() or (points < 0).any():
         raise SemanticInputError('League scoring produced invalid projected points')
@@ -339,11 +346,8 @@ def build_draft_board(
     your_ids: Iterable[int] = (),
 ) -> pd.DataFrame:
     """Build a league-specific board with no missing-input substitutions."""
-    if pd.to_numeric(players.get('adp'), errors='coerce').isna().any():
-        raise SemanticInputError(
-            'Board contains missing ADP; no neutral fallback is allowed'
-        )
-    scored = score_projections(players, profile)
+    adp = validated_adp(players)
+    scored = score_projections(players.assign(adp=adp), profile)
     replacement = calculate_replacement_levels(scored, profile)
     frame = scored.copy()
     # Positions with no configured roster demand are retained for diagnostics,
@@ -388,7 +392,7 @@ def build_draft_board(
     frame['model_rank'] = frame['value_signal'].rank(ascending=False, method='average')
     frame['market_rank'] = frame['adp'].rank(ascending=True, method='average')
     if 'espn_id' in frame:
-        espn_ids = pd.to_numeric(frame['espn_id'], errors='coerce')
+        espn_ids = validated_player_ids(frame)
     else:
         espn_ids = pd.Series(np.nan, index=frame.index)
     taken = {int(value) for value in taken_ids}

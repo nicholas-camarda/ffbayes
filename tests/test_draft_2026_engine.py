@@ -110,7 +110,13 @@ def test_unresolved_local_league_settings_fail_closed() -> None:
 
 @pytest.mark.parametrize(
     ('team_count', 'draft_slot', 'current_pick', 'expected'),
-    [(10, 10, 10, 11), (10, 10, 11, 30), (12, 12, 12, 13), (12, 12, 13, 36), (8, 8, 8, 9)],
+    [
+        (10, 10, 10, 11),
+        (10, 10, 11, 30),
+        (12, 12, 12, 13),
+        (12, 12, 13, 36),
+        (8, 8, 8, 9),
+    ],
 )
 def test_snake_pick_boundaries_keep_back_to_back_turns(
     team_count: int, draft_slot: int, current_pick: int, expected: int
@@ -161,23 +167,56 @@ def test_position_scoring_overrides_are_applied() -> None:
 
 
 def test_weekly_bonus_configuration_changes_projection() -> None:
-    players = _players()
-    players['weekly_projection_stats'] = [
-        [stats, stats] for stats in players['projection_stats']
+    players = pd.DataFrame(
+        [
+            {
+                'espn_id': 1,
+                'position': 'QB',
+                'projection_stats': {'3': 1000},
+                'weekly_projection_stats': [{'3': 300}, {'3': 301}],
+                'weekly_projection_periods': [1, 3],
+            },
+            {
+                'espn_id': 2,
+                'position': 'WR',
+                'projection_stats': {'42': 100},
+                'weekly_projection_stats': [{'42': 100}],
+                'weekly_projection_periods': [2],
+            },
+            {
+                'espn_id': -16003,
+                'position': 'DST',
+                'projection_stats': {'80': 0},
+                'weekly_projection_stats': [{'80': 0}],
+                'weekly_projection_periods': [3],
+            },
+        ]
+    )
+    profile = _profile(
+        bonuses=[
+            {'stat_id': '3', 'threshold': 300.0, 'points': 3.0, 'scope': 'weekly'}
+        ],
+        expected_weekly_periods={'1': [1, 3], '2': [2], '-16003': [3]},
+    )
+
+    assert LeagueProfile.from_mapping(profile.to_dict()) == profile
+    assert 'expected_weekly_periods' not in _profile().to_dict()
+    assert score_projections(players, _profile())['projected_points'].tolist() == [
+        40,
+        10,
+        0,
     ]
-    no_bonus = _profile()
-    passing_bonus = _profile(
-        bonuses=[{'stat_id': '3', 'threshold': 300.0, 'points': 3.0, 'scope': 'weekly'}]
-    )
+    assert score_projections(players, profile)['projected_points'].tolist() == [
+        46,
+        10,
+        0,
+    ]
 
-    base = score_projections(players, no_bonus).set_index('name')
-    bonus = score_projections(players, passing_bonus).set_index('name')
+    from ffbayes.evaluation import static_v1
 
-    assert (
-        bonus.loc['QB 1', 'projected_points']
-        == base.loc['QB 1', 'projected_points'] + 6.0
-    )
-    assert bonus.loc['WR 1', 'projected_points'] == base.loc['WR 1', 'projected_points']
+    assert static_v1.score_projections(players, profile)[
+        'projected_points'
+    ].tolist() == [46, 10, 0]
 
 
 def test_flex_and_league_size_change_replacement_and_vor() -> None:
@@ -265,10 +304,7 @@ def test_runtime_draft_state_uses_stable_ids_and_is_actionable() -> None:
 
     with pytest.raises(SemanticInputError, match='unknown player'):
         build_draft_board(
-            players,
-            _profile(draft_slot=3),
-            current_pick=3,
-            taken_ids=[999999],
+            players, _profile(draft_slot=3), current_pick=3, taken_ids=[999999]
         )
 
 
@@ -288,3 +324,120 @@ def test_zero_replacement_level_is_rejected() -> None:
 
     with pytest.raises(SemanticInputError, match='no usable signal'):
         build_draft_board(players, _profile(scoring_items={'999': 1.0}))
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'season': True},
+        {'team_count': 10.5},
+        {'draft_slot': True},
+        {'roster_slots': {'QB': 1, 'RB': 1.5, 'WR': 2, 'TE': 1, 'FLEX': 1}},
+        {'roster_slots': {'QB': True, 'RB': 2, 'WR': 2, 'TE': 1, 'FLEX': 1}},
+        {'scoring_items': {'3': float('nan')}},
+        {'scoring_overrides': {'K': {'80': float('inf')}}},
+        {'scoring_overrides': {'FLEX': {'3': 1}}},
+        {'flex_eligible': ['RB', 'FLEX']},
+        {
+            'bonuses': [
+                {
+                    'stat_id': '3',
+                    'threshold': 300,
+                    'points': float('inf'),
+                    'scope': 'weekly',
+                }
+            ]
+        },
+    ],
+)
+def test_profile_rejects_malformed_scoring_and_roster_inputs(changes) -> None:
+    with pytest.raises(LeagueProfileError):
+        _profile(**changes)
+
+
+def test_overlapping_slot_groups_distinguish_slots_from_positions() -> None:
+    from ffbayes.draft_2026.rules import can_fill_starters
+
+    profile = _profile(
+        roster_slots={'QB': 1, 'RB': 0, 'WR': 0, 'TE': 0, 'FLEX': 1, 'SUPERFLEX': 1},
+        slot_eligibility={
+            'QB': ['QB'],
+            'FLEX': ['RB', 'WR'],
+            'SUPERFLEX': ['QB', 'RB'],
+        },
+    )
+    assert can_fill_starters(['QB', 'RB', 'WR'], profile)
+    assert not can_fill_starters(['QB', 'WR', 'WR'], profile)
+
+
+@pytest.mark.parametrize(
+    'stats', [{}, {'3': None}, {'3': True}, {'unused': float('inf')}, None]
+)
+def test_scoring_rejects_missing_or_corrupt_projection(stats) -> None:
+    players = pd.DataFrame([{'position': 'QB', 'projection_stats': stats}])
+    with pytest.raises(SemanticInputError, match='Projection'):
+        score_projections(players, _profile())
+
+
+def test_scoring_preserves_real_zero_and_sparse_position_stats() -> None:
+    players = pd.DataFrame(
+        [
+            {'position': 'WR', 'projection_stats': {'53': 0}},
+            {'position': 'K', 'projection_stats': {'85': 3}},
+        ]
+    )
+    assert score_projections(players, _profile())['projected_points'].tolist() == [0, 3]
+
+
+@pytest.mark.parametrize('periods', [None, [1], [1, 1], [1, 3], [1, True]])
+def test_weekly_bonus_rejects_unverified_coverage(periods) -> None:
+    players = pd.DataFrame(
+        [
+            {
+                'espn_id': 1,
+                'position': 'QB',
+                'projection_stats': {'3': 1000},
+                'weekly_projection_stats': [{'3': 300}, {'3': 0}],
+                'weekly_projection_periods': periods,
+            }
+        ]
+    )
+    profile = _profile(
+        bonuses=[{'stat_id': '3', 'threshold': 300, 'points': 3, 'scope': 'weekly'}],
+        expected_weekly_periods={'1': [1, 2]},
+    )
+    with pytest.raises(SemanticInputError, match='Weekly projection'):
+        score_projections(players, profile)
+
+
+@pytest.mark.parametrize(
+    'expected', [None, {}, {'1': [1, 1]}, {'1': [True]}, {'1': [0]}, {'1': [1.5]}]
+)
+def test_enabled_weekly_bonus_requires_explicit_expected_periods(expected) -> None:
+    with pytest.raises(LeagueProfileError, match='expected_weekly_periods'):
+        _profile(
+            bonuses=[
+                {'stat_id': '3', 'threshold': 300, 'points': 3, 'scope': 'weekly'}
+            ],
+            expected_weekly_periods=expected,
+        )
+
+
+def test_weekly_coverage_needs_expectations_for_every_scored_player() -> None:
+    players = pd.DataFrame(
+        [
+            {
+                'espn_id': 2,
+                'position': 'QB',
+                'projection_stats': {'3': 1000},
+                'weekly_projection_stats': [{'3': 300}],
+                'weekly_projection_periods': [1],
+            }
+        ]
+    )
+    profile = _profile(
+        bonuses=[{'stat_id': '3', 'threshold': 300, 'points': 3, 'scope': 'weekly'}],
+        expected_weekly_periods={'1': [1]},
+    )
+    with pytest.raises(SemanticInputError, match='Weekly projection for espn_id 2'):
+        score_projections(players, profile)
