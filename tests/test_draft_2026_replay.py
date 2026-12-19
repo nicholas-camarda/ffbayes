@@ -437,3 +437,61 @@ def test_recorded_set_order_and_repeated_launch(automatic_draft, tmp_path, monke
     assert services[-1].handle_board({'profile_id': 'one'})['current_pick'] == 2
     assert services[-1].handle_board({'profile_id': 'two'})['current_pick'] == 1
     assert {file: file.read_bytes() for file in (tmp_path / 'runtime').rglob('*.json')} == files
+
+
+def test_consecutive_advice_survives_offline_resume_and_export(automatic_draft, monkeypatch):
+    launch, services = automatic_draft
+    assert launch('--record', 'one') == 0
+    live = services[-1]
+    request = {'profile_id': 'one'}
+    live.handle_board({**request, 'draft_slot': 1})
+    live.handle_action({**request, 'action': _record(1000, 'mine')})
+    live.handle_board({**request, 'current_pick': 19})
+    turn = live.handle_action({**request, 'action': _record(1048)})
+    assert (turn['current_pick'], turn['next_pick'], turn['timing_status']) == (20, 21, 'back_to_back')
+    rows = turn['decision_table']
+    assert {row['recommendation'] for row in rows} == {'mine', 'taken', 'back_to_back'}
+    choices = [row for row in rows if row['is_available'] and row['is_draftable']]
+    advice = turn['analytics']['recommendation']
+    assert advice['primary']['name'] == choices[0]['name']
+    assert advice['fallbacks'] and not advice['can_wait']
+    for row in [advice['primary'], *advice['fallbacks'], *turn['analytics']['timing_frontier']]:
+        assert row['lane'] == row['recommendation'] == 'back_to_back'
+        assert row['availability_next_pick'] is None
+    for amended in ({'next_pick': None}, {'next_pick': 22}, {'timing_status': 'active'}):
+        with pytest.raises(pipeline.OutputProvenanceError, match='Draft timing'):
+            pipeline.validate_output_provenance({**turn, **amended})
+    visible = pipeline.render_dashboard_html(turn).split('<script')[0]
+    assert visible.count('Back-to-back picks') == 1 + sum(
+        row['is_available'] and row['is_draftable'] for row in rows[:100]
+    )
+    assert all(word not in visible for word in ('Unavailable', 'draft_now', 'can_wait', 'back_to_back'))
+
+    monkeypatch.setattr(dashboard_app, 'load_fresh_inputs', lambda *_: pytest.fail('unexpected fetch'))
+    assert launch('--resume', 'one') == 0
+    resumed = services[-1]
+    snapshot = resumed.write_snapshot(request)
+    export = json.loads(snapshot.read_text())
+    assert export['decision_table'] == rows
+    assert export['analytics']['recommendation'] == advice
+    assert export['provenance']['board_sha256'] == turn['provenance']['board_sha256']
+    replay = json.loads((snapshot.with_suffix('') / 'replay.json').read_text())
+    assert replay['state'] == turn['runtime_state']
+    checkpoint = resumed._checkpoint_path(resumed.profiles['one'])
+    saved = checkpoint.read_bytes()
+    assert replay['recommendation_sha256'] == json.loads(saved)['recommendation_sha256']
+
+    def interrupt(*args, **kwargs):
+        raise OSError('interrupted turn')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_app.os, 'replace', interrupt)
+        with pytest.raises(dashboard_app.DashboardPersistenceError, match='interrupted turn'):
+            resumed.handle_action({**request, 'action': _record(1049, 'mine')})
+    assert checkpoint.read_bytes() == saved
+    assert resumed.handle_board(request)['timing_status'] == 'back_to_back'
+    stale = {**request, 'revision': turn['persistence']['revision']}
+    after = resumed.handle_action({**request, 'action': _record(1049, 'mine')})
+    assert after['timing_status'] == 'active'
+    with pytest.raises(dashboard_app.DashboardRequestError, match='Reload'):
+        resumed.write_snapshot(stale)

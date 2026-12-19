@@ -74,8 +74,10 @@ approximation centered at ADP with:
 availability = 1 - Φ((q - ADP) / σ)
 ```
 
-When a later pick exists, the action is `draft_now` below `0.35` availability
-and `can_wait` otherwise. A missing estimate remains null. The board shows
+When you own the current and immediately following picks, eligible available
+players show `back_to_back` with null availability. Otherwise, when a later
+pick exists, the heuristic gives `draft_now` below `0.35` availability
+and `can_wait` at or above it. A missing estimate remains null. The board shows
 `slot_required` for an unknown slot, `last_turn` on your final turn and
 `no_later_pick` while others finish. After the final selection it shows
 `draft_complete` and stops recommending players.

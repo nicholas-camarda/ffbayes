@@ -476,3 +476,47 @@ def test_both_scorers_reject_ambiguous_or_malformed_stat_ids(stats):
     for scorer in (score_projections, static_v1.score_projections):
         with pytest.raises(SemanticInputError, match='stat|IDs'):
             scorer(frame, _profile())
+
+
+@pytest.mark.parametrize(('slot', 'pick'), [(10, 10), (1, 20), (10, 150)])
+def test_consecutive_turn_only_changes_timing(slot, pick):
+    profile = _profile(draft_slot=slot)
+    players = _players()
+    players.loc[0, 'adp'] = 5
+    before = build_draft_board(players, profile, current_pick=pick - 1)
+    assert before.attrs['next_pick'] == pick
+    assert set(before['recommendation']) == {'draft_now', 'can_wait'}
+    assert before.loc[before.name == 'QB 1', 'availability_next_pick'].item() == pytest.approx(
+        0.20232838 if pick == 10 else 0.006209665 if pick == 20 else 0, abs=1e-8
+    )
+    turn = build_draft_board(players, profile, current_pick=pick)
+    assert turn.attrs['next_pick'] == pick + 1
+    assert turn.loc[turn.name == 'QB 1', 'recommendation'].item() == 'back_to_back'
+    assert set(turn['recommendation']) == {'back_to_back'}
+    assert turn['availability_next_pick'].isna().all()
+    timing = ['recommendation', 'availability_next_pick']
+    pd.testing.assert_frame_equal(before.drop(columns=timing), turn.drop(columns=timing))
+    after = build_draft_board(players, profile, current_pick=pick + 1)
+    assert set(after['recommendation']) == (
+        {'last_turn'} if pick == 150 else {'draft_now', 'can_wait'}
+    )
+
+
+def test_consecutive_csv_preserves_roster_and_eligibility(tmp_path):
+    players = _players()
+    players['espn_id'] = range(1000, 1000 + len(players))
+    profile = _profile(draft_slot=1, bench_slots=0)
+    turn = build_draft_board(players, profile, current_pick=20, your_ids=[1000], taken_ids=[1001])
+    path = tmp_path / 'draft_board.csv'
+    turn.to_csv(path, index=False)
+    advice = pd.read_csv(path, keep_default_na=False).set_index('espn_id')
+    assert advice.loc[1000, 'recommendation'] == 'mine'
+    assert advice.loc[1001, 'recommendation'] == 'taken'
+    assert advice.loc[1002, 'recommendation'] == 'ineligible'  # QB slot already filled
+    assert advice.loc[1030, 'recommendation'] == 'back_to_back'
+    assert advice['availability_next_pick'].eq('').all()
+    with pytest.raises(SemanticInputError, match='both taken and yours'):
+        build_draft_board(players, profile, current_pick=20, your_ids=[1000], taken_ids=[1000])
+    players.loc[0, 'adp'] = float('nan')
+    with pytest.raises(SemanticInputError, match='ADP'):
+        build_draft_board(players, profile, current_pick=20)

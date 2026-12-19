@@ -89,7 +89,10 @@ with the same season and league IDs.
    overall draft always starts at 1 unless you are joining late.
 2. Read **Best fit** for the roster recommendation. **If you wait** estimates
    the chance the player is still available at your next pick. This is a
-   market-based estimate. The board gives no guarantee a player will last.
+   market-based estimate. **Can wait** starts at 35%, below even odds.
+   With **Back-to-back picks** (for example, picks 20 and 21 in slot 1
+   of a ten-team snake draft), you pick again before any opponent.
+   The board skips the estimate and updates roster fit after you pick.
    Open starter counts show one legal arrangement of your players, filling
    dedicated positions before flexible spots when the same lineup fits both.
 3. After a pick on the platform, search by name, team abbreviation or position.
