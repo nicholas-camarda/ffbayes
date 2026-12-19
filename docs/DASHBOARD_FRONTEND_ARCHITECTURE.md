@@ -30,8 +30,10 @@ allowed. A mutation commits only after validation and atomic file replacement.
 
 For the first read, send only `profile_id` to `/api/board`. For changes or
 snapshots, include the latest `persistence.revision` as `revision`. A stale
-tab must reload. If a separate dashboard process changed the file, restart
-the service. A confirmed reset preserves the prior file under `archive/`
+revision returns HTTP 409 and the browser clears the board. **Reload saved
+draft** sends `profile_id` and `reopen: true` to `/api/board` to validate
+and replay the saved history without writing. Missing or invalid saves
+remain blocked. A confirmed reset preserves the prior file under `archive/`
 inside the checkpoint directory before replacing its active name.
 
 ## Browser responsibilities
