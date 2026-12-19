@@ -50,6 +50,10 @@ ffbayes dashboard --year 2026 \
   --profile config/leagues/my-league.local.json
 ```
 
+Set your slot under **League & clock**. Search by player, team or position.
+For a single available match, Enter records **Taken** and Shift + Enter records
+**Mine**. Both only update your local board.
+
 Draft slot and current overall pick are entered in the dashboard at draft time;
 they are not stored in the public example profile. A new board starts at overall
 pick 1, independent of the draft slot. After you click **Taken** or **Mine**, the
@@ -147,6 +151,10 @@ npm test
 `npm test` and `npm run smoke` run the same checks for fixture startup,
 draft interactions and literal display of hostile text. Set `PYTHON` to
 your environment's Python executable if it is not first on your path.
+
+Run `npm run rehearse` for two complete synthetic 160-pick drafts, one on a
+desktop viewport and one on a phone viewport. Each run verifies the recorded
+order, ownership, correction, reload and exported snapshot.
 
 A successful installation can still show **Blocked** when current-season
 sources are missing, stale or incomplete. Read the reported source and

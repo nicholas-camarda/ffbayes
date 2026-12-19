@@ -24,6 +24,7 @@ from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
 from ffbayes.draft_2026.sources import (
     CoverageRequirements,
     SemanticInputError,
+    espn_team_abbreviations,
     fetch_espn_player_payload,
     parse_espn_player_payload,
     reconcile_current_players,
@@ -331,6 +332,12 @@ def build_dashboard_payload(
         'roster_value_version',
     ]
     decision_table = _records(board[[c for c in table_columns if c in board]])
+    if 'pro_team_id' in board:
+        for row, team_id in zip(decision_table, board['pro_team_id']):
+            teams = sorted(espn_team_abbreviations(team_id), key=lambda team: (-len(team), team))
+            if teams:
+                row['team'] = teams[0]
+                row['team_aliases'] = teams[1:]
     if not decision_table or any(row.get('espn_id') is None for row in decision_table):
         raise OutputProvenanceError('Decision table requires stable espn_id values')
     runtime_state = dict(

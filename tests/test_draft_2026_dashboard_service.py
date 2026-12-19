@@ -822,3 +822,27 @@ def test_interrupted_reset_never_leaves_a_gap_in_the_active_save(service, monkey
     assert path.read_bytes() == saved
     assert service.handle_board(request)['current_pick'] == 7
     assert _restart(service).handle_board(request)['current_pick'] == 7
+
+
+def test_starter_display_fills_fixed_positions_before_flex_and_reopens_on_undo(service):
+    request = {'profile_id': 'bill'}
+    original = service.handle_board(request)
+    running_backs = [row for row in original['decision_table'] if row['position'] == 'RB']
+    for player, fixed, flex in zip(running_backs[:3], [1, 0, 0], [2, 2, 1]):
+        result = service.handle_action({**request, 'action': _record(player['espn_id'], 'mine')})
+        assert result['open_starters'].get('RB', 0) == fixed
+        assert result['open_starters']['FLEX'] == flex
+        assert result['open_starters']['WR'] == 2
+    result = service.handle_action({**request, 'action': {'type': 'undo'}})
+    assert result['open_starters']['FLEX'] == 2
+    assert 'RB' not in result['open_starters']
+
+
+def test_board_exposes_team_codes_and_signed_defenses_for_search(service):
+    players = service.fresh_inputs.players
+    players['pro_team_id'] = 14
+    players.loc[players['position'].eq('DST'), 'pro_team_id'] = 17
+    rows = service.handle_board({'profile_id': 'bill'})['decision_table']
+    assert len(rows) == len(players)
+    assert all(row['team'] == 'NE' for row in rows if row['espn_id'] < 0)
+    assert all(row['team'] == 'LAR' and row['team_aliases'] == ['LA'] for row in rows if row['espn_id'] > 0)

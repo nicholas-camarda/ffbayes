@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import webbrowser
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,7 @@ from typing import Any, Mapping, Sequence
 import pandas as pd
 import requests
 
+from ffbayes.draft_2026.decision.lineup import optimize_lineup
 from ffbayes.draft_2026.draft_state import DraftAction, DraftState
 from ffbayes.draft_2026.engine import build_draft_board
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
@@ -83,6 +85,25 @@ def _checkpoint_integer_ids(value: object, field: str) -> list[int]:
 
 def _safe_filename(value: str) -> str:
     return re.sub(r'[^A-Za-z0-9_.-]+', '-', value).strip('-') or 'snapshot'
+
+
+def _open_starters(board: pd.DataFrame, profile: LeagueProfile) -> dict[str, int]:
+    """Display the optimal starters in dedicated slots before using flexible spots."""
+    roster = board.loc[board['roster_status'].eq('mine')]
+    lineup = optimize_lineup(roster, profile)
+    open_slots = Counter(lineup.unfilled_slots)
+    positions = dict(zip(roster['espn_id'], roster['position']))
+    # A tied lineup may have put a starter in FLEX while their fixed slot is open.
+    # Relabel that assignment only. Never change who starts or any utility.
+    for slot, player_id in lineup.assignments:
+        if len(profile.eligible_positions(slot)) <= 1:
+            continue
+        for fixed, _, eligible in profile.slot_groups():
+            if open_slots[fixed] and eligible == (positions[player_id],):
+                open_slots[fixed] -= 1
+                open_slots[slot] += 1
+                break
+    return {slot: open_slots[slot] for slot in profile.roster_slots if open_slots[slot]}
 
 
 class DashboardService:
@@ -498,6 +519,7 @@ class DashboardService:
             coverage_report=fresh_inputs.coverage,
             code_revision=self.code_revision,
         )
+        payload['open_starters'] = _open_starters(board, profile)
         payload['persistence'] = self._persistence_payload(profile.profile_id)
         return payload
 
@@ -588,7 +610,7 @@ class DashboardService:
 
 
 def _dashboard_html() -> str:
-    return """<!doctype html>
+    return r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FFBayes 2026 Draft War Room</title>
 <style>
@@ -596,17 +618,247 @@ def _dashboard_html() -> str:
 <style>.full-panel{margin-bottom:16px}.analysis-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.analysis-heading .eyebrow{margin-bottom:6px}.legend{display:flex;flex-wrap:wrap;gap:10px 16px;color:#a9bfd5;font-size:.75rem;white-space:nowrap}.legend span{display:inline-flex;align-items:center;gap:6px}.legend-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--accent-2)}.legend-dot.vor,.rank-marker.model{background:var(--accent-2)}.legend-dot.survival,.rank-marker.market{background:var(--accent)}.legend-dot.regret{background:#f3a35c}.frontier-chart{margin-top:18px}.frontier-header,.frontier-row{display:grid;grid-template-columns:minmax(230px,1.3fr) repeat(3,minmax(180px,1fr));gap:16px;align-items:center}.frontier-header{padding:0 10px 8px;color:#8fa8c2;font-size:.68rem;letter-spacing:.09em;text-transform:uppercase}.frontier-row{padding:11px 10px;border-top:1px solid #203850}.frontier-row:hover{background:#112a3e}.frontier-player{min-width:0}.frontier-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700;color:#f5fbff}.frontier-subline{display:flex;align-items:center;gap:7px;margin-top:4px;color:var(--muted);font-size:.72rem}.metric-cell{min-width:0}.metric-caption{display:none}.metric-line{display:flex;align-items:center;gap:9px}.metric-track{height:9px;flex:1;min-width:60px;border-radius:99px;background:#1b3047;overflow:hidden}.metric-track i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4d8dff,#65a7ff)}.metric-track.survival i{background:linear-gradient(90deg,#36b79f,#65e0be)}.metric-track.regret i{background:linear-gradient(90deg,#c87745,#f3a35c)}.metric-track.unavailable{border:1px dashed #46627b;background:transparent}.metric-value{min-width:43px;text-align:right;color:#dce9f7;font-size:.78rem;font-variant-numeric:tabular-nums}.lane-badge{display:inline-flex;padding:3px 7px;border-radius:999px;border:1px solid #35516d;font-size:.67rem;color:#b9cee1}.lane-badge.pick-now{border-color:#3d7895;color:#a8d7ff;background:#123149}.lane-badge.wait{border-color:#397b70;color:#a4edda;background:#123633}.lane-badge.unavailable{border-color:#6c5360;color:#e6b5bd;background:#30212b}.cliff-chart{display:grid;grid-template-columns:repeat(6,minmax(130px,1fr));gap:10px;margin-top:16px}.cliff-card{padding:12px;border:1px solid #29445e;border-radius:10px;background:#0b192b}.cliff-card header{display:flex;justify-content:space-between;align-items:baseline;gap:8px}.cliff-card strong{font-size:1rem}.cliff-card header span{color:#91a9c0;font-size:.7rem}.cliff-bar{height:9px;margin:16px 0 10px;border-radius:99px;background:#1b3047;overflow:hidden}.cliff-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4d8dff,#55d6be)}.cliff-card footer{color:#a9bfd5;font-size:.72rem}.comparative-summary{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 3px}.summary-chip{padding:6px 10px;border:1px solid #29445e;border-radius:999px;background:#0b192b;color:#b9cee1;font-size:.74rem}.summary-chip strong{color:#f5fbff}.summary-chip.model{border-color:#38678c}.summary-chip.market{border-color:#397b70}.rank-axis{display:flex;justify-content:space-between;margin:17px 12px 5px 285px;color:#7f99b2;font-size:.67rem;text-transform:uppercase;letter-spacing:.06em}.comparative-chart{display:grid}.comparative-row{display:grid;grid-template-columns:minmax(230px,265px) minmax(0,1fr);gap:20px;align-items:center;padding:12px 10px;border-top:1px solid #203850}.comparative-row:hover{background:#112a3e}.comparative-player strong{display:block;color:#f5fbff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.comparative-player span{display:block;margin-top:5px;color:#a9bfd5;font-size:.73rem}.gap-badge{display:inline-block!important;width:max-content;margin-top:5px;padding:2px 6px;border-radius:999px;border:1px solid #3a607a;color:#abd7ff!important;font-size:.65rem!important}.gap-badge.market-early{border-color:#397b70;color:#a4edda!important}.rank-track{position:relative;height:24px;border-radius:8px;background:repeating-linear-gradient(90deg,#193048 0,#193048 1px,transparent 1px,transparent 10%);border-bottom:1px solid #36516b}.rank-marker{position:absolute;top:50%;width:12px;height:12px;border:2px solid #07111f;border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 0 2px #ffffff18}.rank-marker::after{content:attr(aria-label);position:absolute;top:16px;left:50%;transform:translateX(-50%);font-size:.63rem;color:#c1d4e6;white-space:nowrap}.rank-values{display:flex;gap:18px;margin-top:14px;color:#91a9c0;font-size:.72rem}.rank-values b{font-weight:700;color:#b9cee1}.rank-values .model-value b{color:#83b8ff}.rank-values .market-value b{color:#7de2c2}@media(max-width:980px){.frontier-header{display:none}.frontier-row{grid-template-columns:1fr;gap:8px}.metric-caption{display:block;margin-bottom:4px;color:#8fa8c2;font-size:.68rem;text-transform:uppercase;letter-spacing:.07em}.cliff-chart{grid-template-columns:repeat(3,minmax(130px,1fr))}.rank-axis{margin-left:220px}.comparative-row{grid-template-columns:minmax(180px,220px) minmax(0,1fr)}}@media(max-width:620px){.analysis-heading{display:block}.legend{margin-top:12px}.cliff-chart{grid-template-columns:repeat(2,minmax(130px,1fr))}.rank-axis{margin-left:0}.comparative-row{grid-template-columns:1fr;gap:8px}.rank-values{margin-top:12px}}</style>
 <style>.market-guide{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:17px 0 18px}.guide-card{padding:11px 13px;border:1px solid #29445e;border-radius:10px;background:#0b192b}.guide-card strong{display:block;color:#f5fbff;font-size:.84rem}.guide-card p{margin:5px 0 0;color:#a9bfd5;font-size:.75rem;line-height:1.4}.guide-card.model{border-color:#38678c}.guide-card.market{border-color:#397b70}.guide-card.action{border-color:#82633c}.guide-kicker{display:block;margin-bottom:4px;color:#83b8ff;font-size:.66rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase}.guide-card.market .guide-kicker{color:#7de2c2}.guide-card.action .guide-kicker{color:#f3bf78}.explain-callout{display:flex;align-items:flex-start;gap:10px;padding:11px 13px;border:1px solid #31506b;border-radius:10px;background:#10253a;color:#c4d7e9;font-size:.8rem;line-height:1.45}.explain-callout strong{color:#fff;white-space:nowrap}@media(max-width:760px){.market-guide{grid-template-columns:1fr}.explain-callout{display:block}.explain-callout strong{display:block;margin-bottom:4px}}</style>
 <style>
-#ready[data-loaded="false"] > :not(.control-panel), .clock-hero[hidden] {display:none}
+/* The selection and clock stay close together. Full analysis follows the board. */
+[hidden],#ready[data-loaded="false"]>:not(.control-panel){display:none!important}
+:root{--mint:#6ee7ce;--sub:#b6c5d9;--edge:#283c54;--dark:#0a1525}
+body{background:#081321;font-variant-numeric:tabular-nums}
+main{width:min(1240px,100%);margin:auto;padding:0 24px 32px}
+#ready{min-width:0}
+button,input,select,summary{font:inherit}
+button,select,input{min-height:40px;border:1px solid #3a506a;border-radius:8px;font-weight:600;color:#f2f6fc;background:#101f33;padding:8px 13px}
+button:hover,select:hover{background:#203853}
+button:disabled{opacity:.52;cursor:default}
+:focus-visible{outline:3px solid #ffcf76;outline-offset:3px}
+summary{cursor:pointer;font-weight:600;color:var(--sub);font-size:13px}
+summary:hover{color:#fff}
+.app-header,.wordmark,.draft-strip,.clock-hero,.board-search,.board-caption,.lists{display:flex;align-items:center}
+.app-header{gap:12px;padding:17px 0;margin:0;border:0}
+.wordmark{gap:10px;margin-right:auto}
+.wordmark h1{font-size:26px;letter-spacing:-1.2px;line-height:1.15;margin:0}
+.wordmark h1 span{color:var(--mint)}
+.year{color:var(--sub);font-size:13px;letter-spacing:1px}
+#league{max-width:35%;width:auto;min-width:120px;text-overflow:ellipsis}
+#settings-toggle,#undo,#league{font-size:14px}
+#settings-panel{padding:14px 0;border-top:1px solid var(--edge)}
+#settings-panel .controls{display:flex;align-items:end;gap:10px;flex-wrap:wrap}
+.controls label{font-size:13px;color:var(--sub);display:grid;gap:4px;max-width:150px}
+#league-settings{margin:12px 0 0}
+#new-draft{color:#ffbba8}
+#sync-clock,#set-slot{background:var(--mint);color:#052f31;border-color:transparent}
+.draft-strip{gap:18px;padding:13px 0;border-top:1px solid var(--edge)}
+.clock-hero{gap:18px;min-width:0;width:auto;background:none;padding:0;border:0;box-shadow:none;text-align:left}
+.clock-hero strong{display:inline;font-size:26px;letter-spacing:-.7px;line-height:1.1;margin:0}
+#next-pick-hero{color:var(--mint);font-size:16px;font-weight:600}
+#set-slot{min-height:34px;font-size:13px}
+#last-action{font-size:14px;margin-left:auto;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#undo{margin-left:0;white-space:nowrap}
+#status{margin:0 0 10px;font-size:13px;color:var(--sub);overflow-wrap:anywhere}
+#status.notice{color:#ffce7f;padding:10px 0;font-size:15px}
+#status.quiet{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%)}
+.decision-strip{display:grid;grid-template-columns:1.26fr 1fr;gap:14px;margin-bottom:14px}
+#recommendation-panel,#roster-panel{min-width:0;border:1px solid var(--edge);background:#101f33;padding:18px 20px;border-radius:12px}
+#recommendation-panel{display:grid;grid-template-columns:1.35fr 1fr;column-gap:16px;background:linear-gradient(115deg,#0c3238,#102638);border-color:#25545c}
+.eyebrow,.recommendation-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1.3px;line-height:1.3;margin:0;color:var(--sub)}
+.recommendation-label{color:var(--mint)}
+#fit-name,#wait-value{display:block;font-size:23px;color:#f8fbff;letter-spacing:-.5px;line-height:1.15;font-weight:700;margin:6px 0 4px;overflow-wrap:anywhere}
+#wait-panel{border-left:1px solid #34525e;padding-left:22px}
+#fit-value,#wait-label{color:#c2d7e4;font-size:14px;margin:0;line-height:1.35}
+#alternatives{grid-column:1/-1;margin-top:12px}
+#alternatives[open]{padding-top:8px;border-top:1px solid #335061}
+#recommendation{margin-top:10px;font-size:14px}
+#recommendation .list-item{margin-top:5px}
+#open-starters{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+#open-starters span{padding:4px 8px;color:#f2f7ff;font-size:13px;font-weight:600;border:1px solid #334961;border-radius:5px}
+.lists{align-items:start;gap:16px;flex-wrap:wrap}
+.lists details[open]{width:100%}
+.lists .list{max-height:245px;overflow:auto;margin-top:8px}
+.table-panel{background:#0d1b2e;box-shadow:none;border:1px solid var(--edge);border-radius:12px;padding:14px;margin:0 0 12px}
+.board-search{gap:10px}
+.search-box{position:relative;flex:1;min-width:0}
+#player-search{font-size:16px;width:100%;height:46px;font-weight:500;background:#081523;padding:10px 60px 10px 15px}
+#player-search::placeholder{color:#a4b9ce}
+#player-search::-webkit-search-cancel-button{display:none}
+#clear-search{position:absolute;right:5px;top:4px;min-height:38px;border:0;font-size:13px;color:var(--mint);padding:5px;background:none}
+#player-filter{height:46px;min-width:138px;font-size:14px}
+.board-caption{justify-content:space-between;padding:9px 2px;font-size:12px;color:var(--sub);gap:10px}
+#match-count{font-weight:600;white-space:nowrap}
+.skip-results{color:var(--mint);font-size:14px}
+.skip-results:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.table-wrap{max-height:clamp(390px,61vh,800px);border-radius:7px;border-color:#2a3d53;margin:0;overscroll-behavior:contain;scroll-padding:46px 0 8px}
+#board-panel table{min-width:0}
+#board-panel td,#board-panel th{font-size:14px;padding:9px 10px}
+#board-panel th{font-size:11px;letter-spacing:.65px;background:#172941;line-height:1.3}
+#board-panel td{vertical-align:middle}
+#board .player{min-width:140px;max-width:285px;white-space:normal;overflow-wrap:anywhere;font-size:15px;font-weight:650}
+#board .player small{display:block;color:var(--sub);font-size:12px;margin-top:2px}
+#board .state{font-size:13px;white-space:normal;color:var(--sub);overflow-wrap:anywhere;max-width:160px}
+#board .actions{width:1%;text-align:right;white-space:nowrap}
+#board .actions button{font-size:13px;min-height:38px;min-width:57px;padding:6px 10px;margin:0 0 0 5px}
+#board button[data-action=taken]{background:#213651;border-color:#425b7c;color:#fff}
+#board button[data-action=mine]{background:#1a4a4b;border-color:#327974;color:#9af6df}
+#board button[data-action=queue]{background:transparent;color:#c5d5e7;border-color:transparent}
+#board button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
+#board .actions button:hover{filter:brightness(1.32)}
+#board tr[data-owned=mine] .state{color:var(--mint)}
+#board tr[data-owned=taken]{color:#a6bad0}
+#no-matches{margin:0;padding:30px;text-align:center}
+#analysis>summary{padding:16px;background:#101e31;font-size:15px;border:1px solid var(--edge);border-radius:10px}
+#analysis[open]>summary{margin-bottom:12px}
+@media(max-width:1030px){
+  main{padding:0 14px 24px}
+  #board-panel th,#board-panel td{padding:8px 6px}
+  #board .state{max-width:90px}
+  #board .actions button{min-width:50px;margin-left:3px;padding:6px}
+  #board .player{min-width:105px}
+  #recommendation-panel,#roster-panel{padding:14px}
+  #fit-name,#wait-value{font-size:20px}
+  #wait-panel{padding-left:12px}
+}
+@media(max-width:820px){
+  main{padding:0 12px 24px}
+  .app-header{display:flex;flex-direction:row;flex-wrap:nowrap;gap:8px;padding:11px 0}
+  .wordmark h1{font-size:21px}.year{display:none}
+  #league{max-width:38%;min-width:0;flex:1}
+  #settings-toggle,#league,#undo,#set-slot{font-size:13px;padding:7px 9px;width:auto;min-height:40px}
+  #settings-panel .controls{display:grid;grid-template-columns:1fr 1fr;align-items:end}
+  #settings-panel .controls>*{max-width:none;min-width:0;width:100%;font-size:13px}
+  #settings-panel input{min-width:0;width:100%;font-size:16px}
+  .draft-strip{padding:10px 0;gap:6px;flex-wrap:wrap}
+  .clock-hero{flex:1;gap:11px}
+  .clock-hero strong{font-size:21px;white-space:nowrap}
+  #next-pick-hero{font-size:13px}
+  #last-action{order:3;flex-basis:100%;margin:0;font-size:12px}
+  #last-action:empty{display:none}
+  .decision-strip{grid-template-columns:1fr;gap:8px;margin-bottom:9px}
+  #recommendation-panel,#roster-panel{padding:12px 14px;border-radius:10px}
+  #fit-name,#wait-value{font-size:19px;line-height:1.15}
+  #fit-value,#wait-label{font-size:13px}
+  #alternatives{margin-top:8px}
+  .lists{gap:12px}
+  #open-starters{gap:5px;margin:7px 0}
+  #open-starters span{font-size:12px;padding:2px 6px}
+  #board-panel{padding:9px;border-radius:10px}
+  .board-search{gap:7px}
+  #player-search{padding-left:9px}
+  #player-search:placeholder-shown{padding-right:4px}
+  #player-search::placeholder{font-size:14px}
+  #player-filter{min-width:0;width:106px;padding:7px 6px;font-size:13px}
+  #search-help{display:none}
+  .table-wrap{max-height:min(66vh,610px);scroll-padding-top:5px;overscroll-behavior:auto}
+  #board-panel table,#board{display:block;width:100%}
+  #board-panel thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #board tr{display:grid;grid-template-columns:1fr auto;gap:7px 8px;padding:12px 9px 9px;border-bottom:1px solid var(--edge);align-items:center}
+  #board-panel #board td{display:block;white-space:normal;min-width:0;max-width:none;border:none;padding:0}
+  #board-panel #board .rank{grid-column:1;grid-row:1;color:var(--sub);font-size:12px;align-self:start}
+  #board-panel #board .player{grid-column:1;grid-row:1;padding-left:29px;line-height:1.26;font-size:15px}
+  #board-panel #board .actions{width:auto;grid-row:1;grid-column:2;display:flex;gap:5px;flex-wrap:nowrap;align-self:start}
+  #board-panel #board .actions button{min-width:0;min-height:42px;margin:0;padding:6px 8px}
+  #board-panel #board .actions [data-action=queue]{position:absolute;right:9px;bottom:4px;min-height:33px;padding:3px 6px;border-color:#3a506a}
+  #board tr{position:relative}
+  #board-panel #board .state{grid-column:1/-1;padding-right:78px;font-size:12px;overflow-wrap:anywhere}
+  #board-panel #board .figure{display:none}
+  #board .mobile-metrics{display:block;margin-top:3px;color:var(--sub);font-size:12px;line-height:1.4}
+  #analysis>summary{font-size:14px}
+}
+@media(min-width:821px){.mobile-metrics{display:none}}
+@media(max-width:370px){
+  main{padding-inline:8px}
+  #board-panel #board .actions button{padding-inline:6px;font-size:12px}
+  #settings-toggle,#league,#undo,#set-slot{font-size:12px;padding-inline:6px}
+  .clock-hero{gap:7px}.clock-hero strong{font-size:18px}
+  #next-pick-hero{font-size:12px}
+  #player-filter{width:93px}
+  #player-search::placeholder{font-size:12px}
+}
 </style>
-<body><main><header class="app-header"><div><p class="eyebrow">Live draft assistant</p><h1>FFBayes 2026 Draft War Room</h1><p class="muted">A live, server-confirmed board for making the next pick with context.</p></div><div class="clock-hero" hidden><p class="eyebrow">On the clock</p><strong id="current-pick-hero">Pick 1</strong><span id="next-pick-hero" class="muted">Next user pick —</span></div></header>
-<section id="blocked" class="blocked hidden" role="alert"></section><section id="ready" class="hidden">
-<div class="panel control-panel"><div class="controls"><label class="control">League<select id="league"></select></label><label class="control">Draft slot<input id="draft-slot" type="number" min="1"></label><label class="control">Current overall pick<input id="current-pick" type="number" min="1"></label><button id="sync-clock">Sync clock</button><button id="recalculate">Recalculate board</button><button id="undo">Undo last pick</button><button id="new-draft">Start new draft</button><button id="snapshot">Export snapshot</button></div><div class="status-line"><p id="league-settings" class="muted toolbar-note"></p><p id="status" role="status" class="toolbar-note"></p></div></div>
-<div class="grid primary-grid"><section class="panel feature" id="recommendation-panel"><p class="recommendation-label">Best available now</p><h2>Recommendation</h2><div id="recommendation"></div></section><section class="panel" id="roster-panel"><h2>My roster</h2><div id="roster" class="list"></div><p id="roster-counts" class="muted small"></p></section><section class="panel" id="queue-panel"><h2>Queue</h2><div id="queue" class="list"></div></section></div>
-<section class="panel table-panel" id="board-panel"><div class="table-heading"><div><h2>Draft board</h2><p class="muted small">Use Taken or Mine to advance the server clock. Queue is a watchlist only.</p></div><span class="health-badge">Live board</span></div><div class="table-wrap"><table><thead><tr><th>Rank</th><th>Player</th><th>Pos</th><th>Proj</th><th>VOR</th><th>ADP</th><th>Survival</th><th>Action</th><th>State</th></tr></thead><tbody id="board"></tbody></table></div></section>
+<body><main>
+<section id="blocked" class="blocked hidden" role="alert"></section>
+<section id="ready" class="hidden">
+<div class="control-panel">
+  <header class="app-header">
+    <div class="wordmark"><h1>FF<span>Bayes</span></h1><span class="year">2026</span></div>
+    <select id="league" aria-label="League"></select>
+    <button id="settings-toggle" aria-controls="settings-panel" aria-expanded="false">League &amp; clock</button>
+  </header>
+  <div id="settings-panel" hidden>
+    <div class="controls">
+      <label>Draft slot<input id="draft-slot" type="number" inputmode="numeric" min="1"></label>
+      <label>Current overall pick<input id="current-pick" type="number" inputmode="numeric" min="1"></label>
+      <button id="sync-clock">Sync clock</button>
+      <button id="recalculate">Recalculate board</button>
+      <button id="snapshot">Export snapshot</button>
+      <button id="new-draft">Start new draft</button>
+    </div>
+    <p id="league-settings" class="muted small"></p>
+  </div>
+  <div class="draft-strip">
+    <div class="clock-hero" hidden>
+      <strong id="current-pick-hero">Pick 1</strong>
+      <span id="next-pick-hero"></span>
+      <button id="set-slot" hidden>Set my slot</button>
+    </div>
+    <div id="last-action"></div>
+    <button id="undo">Undo last pick</button>
+  </div>
+  <p id="status" role="status" class="toolbar-note"></p>
+</div>
+
+<div class="decision-strip">
+  <section id="recommendation-panel">
+    <div class="fit">
+      <div class="recommendation-label">Best fit</div>
+      <h2 id="fit-name">Recommendation</h2>
+      <p id="fit-value"></p>
+    </div>
+    <div id="wait-panel">
+      <p class="eyebrow">If you wait</p>
+      <strong id="wait-value"></strong>
+      <span id="wait-label"></span>
+    </div>
+    <details id="alternatives"><summary>Why this pick &amp; alternatives</summary><div id="recommendation"></div></details>
+  </section>
+  <section id="roster-panel">
+    <div class="eyebrow">Open starter slots</div>
+    <div id="open-starters"></div>
+    <div class="lists">
+      <details id="roster-drawer"><summary id="roster-label">My roster</summary>
+        <p id="roster-counts" class="muted small"></p><div id="roster" class="list"></div>
+      </details>
+      <details id="queue-panel"><summary id="queue-label">Queue</summary><div id="queue" class="list"></div></details>
+    </div>
+  </section>
+</div>
+<section class="panel table-panel" id="board-panel" aria-label="Draft board">
+  <div class="board-search">
+    <div class="search-box">
+      <input type="search" id="player-search" autocomplete="off" autocapitalize="none" spellcheck="false"
+        placeholder="Player, team or position" aria-label="Find a player, team or position" aria-controls="board" aria-describedby="search-help">
+      <button id="clear-search" hidden>Clear</button>
+    </div>
+    <select id="player-filter" aria-label="Player list">
+      <option value="all">All players</option><option value="available">Available</option>
+      <option value="mine">Mine</option><option value="taken">Taken</option><option value="queued">Queue</option>
+    </select>
+  </div>
+  <div class="board-caption">
+    <span id="match-count" role="status"></span>
+    <span id="search-help">Press / to search. For one match, Enter marks Taken and Shift + Enter marks Mine.</span>
+  </div>
+  <a class="skip-results" href="#analysis-summary">Skip player rows to analysis</a>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Player results">
+    <table aria-label="Player ranking and pick actions">
+      <thead><tr><th>#</th><th>Player</th><th>Proj</th><th>VOR</th><th>ADP</th>
+        <th>At next pick</th><th>State</th><th>Mark pick</th></tr></thead>
+      <tbody id="board"></tbody>
+    </table>
+    <p id="no-matches" hidden>No players match. Try a shorter name or clear the filter.</p>
+  </div>
+</section>
+<details id="analysis"><summary id="analysis-summary">Timing, position depth, market comparison &amp; data health</summary>
 <section class="panel full-panel" id="timing-frontier"><div class="analysis-heading"><div><p class="eyebrow">Decision timing</p><h2>Timing frontier</h2><p class="muted small">The visual tradeoff behind “draft now” versus “can wait.”</p></div><div class="legend"><span><i class="legend-dot vor"></i>VOR</span><span><i class="legend-dot survival"></i>Survival</span><span><i class="legend-dot regret"></i>Regret</span></div></div><div class="frontier-chart"><div class="frontier-header"><span>Player</span><span>Pick-now value</span><span>Next-pick survival</span><span>Projection gap</span></div><div id="frontier"></div></div></section>
 <section class="panel full-panel" id="positional-cliffs"><div class="analysis-heading"><div><p class="eyebrow">Roster construction</p><h2>Positional cliffs</h2><p class="muted small">Where the next player at a position costs the most value.</p></div></div><div id="cliffs" class="cliff-chart"></div></section>
 <section class="panel full-panel" id="comparative-explainer"><div class="analysis-heading"><div><p class="eyebrow">Market signal</p><h2>Market vs model</h2><p class="muted small">This is a confidence check, not a second recommendation.</p></div><div class="legend"><span><i class="legend-dot model"></i>Our model</span><span><i class="legend-dot market"></i>Draft market</span></div></div><div class="explain-callout"><strong>What is the gap?</strong><span>Blue is what this league’s scoring, roster rules, projections, and scarcity suggest. Green is where the public market is drafting the player. Close markers mean agreement; a wide gap means “investigate,” not “automatically override the recommendation.”</span></div><div class="market-guide"><div class="guide-card model"><span class="guide-kicker">Blue · our model</span><strong>League-aware math</strong><p>Converts projections using your scoring and accounts for replacement value, roster demand, and scarcity.</p></div><div class="guide-card market"><span class="guide-kicker">Green · draft market</span><strong>What other drafters do</strong><p>ADP is the average draft position from the current public market. It reflects consensus, news, and human judgment.</p></div><div class="guide-card action"><span class="guide-kicker">How to use it</span><strong>Use the gap as a question</strong><p>If the markers are close, ignore the panel. If they are far apart, keep the main recommendation unless you have a specific reason to change course.</p></div></div><div id="comparative-summary" class="comparative-summary"></div><div class="rank-axis"><span>1</span><span>Earlier</span><span>Later</span><span>50+</span></div><div id="comparative" class="comparative-chart"></div></section>
-<section class="panel full-panel" id="freshness-panel"><div class="panel-heading"><div><p class="eyebrow">Input status</p><h2>Data health</h2><p id="freshness" class="muted small health-summary"></p></div><span id="freshness-status" class="health-badge">Validated</span></div><div id="freshness-metrics" class="health-grid"></div><div id="source-list" class="source-list"></div><details id="provenance-details" class="provenance-details"><summary>View technical provenance</summary><pre id="provenance" class="muted small"></pre></details></section></section></main>
+<section class="panel full-panel" id="freshness-panel"><div class="panel-heading"><div><p class="eyebrow">Input status</p><h2>Data health</h2><p id="freshness" class="muted small health-summary"></p></div><span id="freshness-status" class="health-badge">Validated</span></div><div id="freshness-metrics" class="health-grid"></div><div id="source-list" class="source-list"></div><details id="provenance-details" class="provenance-details"><summary>View technical provenance</summary><pre id="provenance" class="muted small"></pre></details></section></details></section></main>
 <script>
 let leagues=[];let currentPayload=null;let pending=false;let clockDirty=false;const $=id=>document.getElementById(id);const fmt=(v,d=1)=>v==null?'—':Number(v).toFixed(d);const esc=v=>String(v==null?'—':v);
 function showBlocked(message){$('blocked').classList.remove('hidden');$('ready').classList.add('hidden');$('blocked').textContent='Dashboard blocked: '+message;}
@@ -624,32 +876,210 @@ function timingLabel(){
   return {slot_required:'Draft slot required', last_turn:'Your last turn',
     no_later_pick:'No later pick', draft_complete:'Draft complete', active:'Unavailable'}[currentPayload.timing_status];
 }
+function availabilityLabel(chance){
+  if(chance==null)return timingLabel();
+  if(chance>0 && chance<0.005)return '<1%';
+  if(chance<1 && chance>=0.995)return '>99%';
+  return fmt(chance*100,0)+'%';
+}
 function laneLabel(lane){return lane==='pick_now'?'Draft now':lane==='wait'?'Can wait':timingLabel();}
 function metricCell(label,value,max,kind,formatter,unavailable=false){const cellNode=document.createElement('div');cellNode.className='metric-cell';const caption=document.createElement('span');caption.className='metric-caption';caption.textContent=label;const line=document.createElement('div');line.className='metric-line';const track=document.createElement('div');track.className='metric-track '+kind;const fill=document.createElement('i');if(unavailable){track.classList.add('unavailable');}else{fill.style.width=Math.max(0,Math.min(100,(Number(value)/max)*100))+'%';track.appendChild(fill);}const valueNode=document.createElement('span');valueNode.className='metric-value';valueNode.textContent=unavailable?timingLabel():formatter(Number(value));line.append(track,valueNode);cellNode.append(caption,line);return cellNode;}
-function renderTiming(rows){const frontier=$('frontier');frontier.replaceChildren();const visible=rows.slice(0,12);const maxVor=Math.max(1,...visible.map(row=>Number(row.vor)||0));const maxRegret=Math.max(1,...visible.map(row=>Number(row.expected_regret)||0));for(const row of visible){const wrap=document.createElement('div');wrap.className='frontier-row';const player=document.createElement('div');player.className='frontier-player';const name=document.createElement('span');name.className='frontier-name';name.textContent='#'+esc(row.board_rank)+' · '+row.name;const subline=document.createElement('span');subline.className='frontier-subline';const pos=document.createElement('span');pos.textContent=row.position;const badge=document.createElement('span');badge.className='lane-badge '+String(row.lane||'unavailable').replace('_','-');badge.textContent=laneLabel(row.lane);subline.append(pos,badge);player.append(name,subline);const survivalMissing=row.availability_next_pick==null;wrap.append(player,metricCell('Pick-now value',row.vor,maxVor,'vor',value=>fmt(value),false),metricCell('Next-pick survival',row.availability_next_pick,1,'survival',value=>fmt(value*100,0)+'%',survivalMissing),metricCell('Projection gap',row.expected_regret,maxRegret,'regret',value=>fmt(value)));frontier.appendChild(wrap);}}
+function renderTiming(rows){const frontier=$('frontier');frontier.replaceChildren();const visible=rows.slice(0,12);const maxVor=Math.max(1,...visible.map(row=>Number(row.vor)||0));const maxRegret=Math.max(1,...visible.map(row=>Number(row.expected_regret)||0));for(const row of visible){const wrap=document.createElement('div');wrap.className='frontier-row';const player=document.createElement('div');player.className='frontier-player';const name=document.createElement('span');name.className='frontier-name';name.textContent='#'+esc(row.board_rank)+' · '+row.name;const subline=document.createElement('span');subline.className='frontier-subline';const pos=document.createElement('span');pos.textContent=row.position;const badge=document.createElement('span');badge.className='lane-badge '+String(row.lane||'unavailable').replace('_','-');badge.textContent=laneLabel(row.lane);subline.append(pos,badge);player.append(name,subline);const survivalMissing=row.availability_next_pick==null;wrap.append(player,metricCell('Pick-now value',row.vor,maxVor,'vor',value=>fmt(value),false),metricCell('Next-pick survival',row.availability_next_pick,1,'survival',availabilityLabel,survivalMissing),metricCell('Projection gap',row.expected_regret,maxRegret,'regret',value=>fmt(value)));frontier.appendChild(wrap);}}
 function renderCliffs(rows){const cliffs=$('cliffs');cliffs.replaceChildren();const maxCliff=Math.max(1,...rows.map(row=>Number(row.strongest_cliff)||0));for(const row of rows){const card=document.createElement('article');card.className='cliff-card';const header=document.createElement('header');const position=document.createElement('strong');position.textContent=row.position;const available=document.createElement('span');available.textContent=esc(row.players_available)+' available';header.append(position,available);const bar=document.createElement('div');bar.className='cliff-bar';const fill=document.createElement('i');fill.style.width=Math.max(0,Math.min(100,(Number(row.strongest_cliff||0)/maxCliff)*100))+'%';bar.appendChild(fill);const footer=document.createElement('footer');footer.textContent=fmt(row.strongest_cliff)+' pt drop after '+esc(row.cliff_after_rank);card.append(header,bar,footer);cliffs.appendChild(card);}}
 function summaryChip(label,count,kind){const chip=document.createElement('span');chip.className='summary-chip '+kind;const strong=document.createElement('strong');strong.textContent=count;chip.append(strong,document.createTextNode(' '+label));return chip;}
 function renderComparative(rows){const comparative=$('comparative');comparative.replaceChildren();const outliers=rows.filter(row=>Math.abs(Number(row.rank_gap))>=3).slice(0,8);const modelEarly=outliers.filter(row=>Number(row.rank_gap)>0).length;const marketEarly=outliers.filter(row=>Number(row.rank_gap)<0).length;const summary=$('comparative-summary');summary.replaceChildren(summaryChip('model-early outliers',modelEarly,'model'),summaryChip('market-early outliers',marketEarly,'market'));const maxRank=Math.max(50,...outliers.flatMap(row=>[Number(row.model_rank)||0,Number(row.market_rank)||0]));for(const row of outliers){const wrap=document.createElement('div');wrap.className='comparative-row';const player=document.createElement('div');player.className='comparative-player';const name=document.createElement('strong');name.textContent=row.name;const info=document.createElement('span');info.textContent=row.position;const gap=document.createElement('span');const gapValue=Number(row.rank_gap);gap.className='gap-badge '+(gapValue<0?'market-early':'');gap.textContent=gapValue>0?'Model '+fmt(gapValue,0)+' earlier':'Market '+fmt(Math.abs(gapValue),0)+' earlier';info.append(document.createTextNode(' · '),gap);player.append(name,info);const visual=document.createElement('div');const track=document.createElement('div');track.className='rank-track';const modelMarker=document.createElement('span');modelMarker.className='rank-marker model';modelMarker.style.left=((Number(row.model_rank)-1)/(maxRank-1)*100)+'%';modelMarker.setAttribute('aria-label','Model '+fmt(row.model_rank,0));modelMarker.title='Model rank '+fmt(row.model_rank,0);const marketMarker=document.createElement('span');marketMarker.className='rank-marker market';marketMarker.style.left=((Number(row.market_rank)-1)/(maxRank-1)*100)+'%';marketMarker.setAttribute('aria-label','Market '+fmt(row.market_rank,0));marketMarker.title='Market rank '+fmt(row.market_rank,0);track.append(modelMarker,marketMarker);const values=document.createElement('div');values.className='rank-values';const modelValue=document.createElement('span');modelValue.className='model-value';const modelStrong=document.createElement('b');modelStrong.textContent=fmt(row.model_rank,0);modelValue.append(document.createTextNode('Model '),modelStrong);const marketValue=document.createElement('span');marketValue.className='market-value';const marketStrong=document.createElement('b');marketStrong.textContent=fmt(row.market_rank,0);marketValue.append(document.createTextNode('Market '),marketStrong);values.append(modelValue,marketValue);visual.append(track,values);wrap.append(player,visual);comparative.appendChild(wrap);}}
-function renderAnalytics(){const a=currentPayload.analytics||{};const rec=$('recommendation');rec.replaceChildren();const primary=a.recommendation&&a.recommendation.primary;if(primary){const title=document.createElement('div');title.className='metric';title.textContent=primary.name;rec.appendChild(title);const why=document.createElement('p');const survival=primary.availability_next_pick==null?timingLabel():fmt(primary.availability_next_pick*100,0)+'%';why.textContent=primary.rationale+((currentPayload.runtime_state.your_ids||[]).length?' Roster utility '+fmt(primary.marginal_usable_points)+' ·':'')+' VOR '+fmt(primary.vor)+' · '+(primary.availability_next_pick==null?survival:'survival '+survival);rec.appendChild(why);}else if(currentPayload.timing_status==='draft_complete')rec.textContent='Draft complete. Review your roster or save a snapshot.';
-else if(currentPayload.timing_status==='no_later_pick')rec.textContent='Keep marking the remaining selections as Taken.';
-else rec.textContent='No available players.';
-const fallback=document.createElement('div');for(const row of (a.recommendation?.fallbacks||[]))fallback.appendChild(item(row,'fallback · projection gap '+fmt(row.expected_regret)));rec.appendChild(fallback);$('roster').replaceChildren(...(a.roster||[]).map(row=>item(row,'mine')));$('roster-counts').textContent=Object.entries(a.roster_position_counts||{}).map(([position,count])=>position+' '+count).join(' · ')||'No players recorded';$('queue').replaceChildren(...(a.queue||[]).map(row=>item(row,'queued')));renderTiming(a.timing_frontier||[]);renderCliffs(a.positional_cliffs||[]);renderComparative(a.comparative||[]);}
-function renderBoard(){const body=$('board');body.replaceChildren();if(!currentPayload)return;const queued=new Set(currentPayload.runtime_state.queue_ids||[]);const topIds=new Set(currentPayload.decision_table.slice(0,100).map(row=>row.espn_id));const visible=currentPayload.decision_table.filter(row=>topIds.has(row.espn_id)||row.roster_status==='mine'||row.roster_status==='taken'||queued.has(row.espn_id));for(const row of visible){const tr=document.createElement('tr');tr.dataset.playerId=String(row.espn_id);const status=row.roster_status||'available';tr.append(cell(row.board_rank),cell(row.name),cell(row.position),cell(fmt(row.projected_points)),cell(fmt(row.vor)),cell(fmt(row.adp)),cell(row.availability_next_pick==null?timingLabel():fmt(Number(row.availability_next_pick)*100,0)+'%'));const actions=document.createElement('td');for(const [type,label] of [['taken','Taken'],['mine','Mine'],['queue',queued.has(row.espn_id)?'Unqueue':'Queue']]){const button=document.createElement('button');button.type='button';button.dataset.type=type;button.dataset.action=type;button.dataset.id=String(row.espn_id);button.textContent=label;
-  button.disabled=currentPayload.timing_status==='draft_complete' && status==='available' && type!=='queue';
-  actions.appendChild(button);if(type!=='queue')actions.appendChild(document.createTextNode(' '));}tr.appendChild(actions);const state=cell((queued.has(row.espn_id)?'queued · ':'')+status+' · '+(row.recommendation===currentPayload.timing_status?timingLabel():row.recommendation));state.className=status==='mine'?'status-mine':status==='taken'?'status-taken':'';tr.appendChild(state);body.appendChild(tr);}const saved=currentPayload.persistence||{};const saveMessage=saved.message?' · '+saved.message:'';const complete=currentPayload.timing_status==='draft_complete';
-  const next=currentPayload.next_pick==null?timingLabel():'next pick '+esc(currentPayload.next_pick);
-  $('status').textContent=(complete?'Draft complete':'Current pick '+esc(currentPayload.current_pick)+' · '+next)
-    +' · '+currentPayload.decision_table.length+' validated players'+saveMessage;
+function renderAnalytics(){
+  const a=currentPayload.analytics;
+  const rec=$('recommendation');
+  rec.replaceChildren();
+  const primary=a.recommendation.primary;
+  const fit=primary && currentPayload.decision_table.find(row=>row.espn_id===primary.espn_id);
+  const complete=currentPayload.timing_status==='draft_complete';
   const finished=complete || currentPayload.timing_status==='no_later_pick';
-  document.querySelector('#recommendation-panel .recommendation-label').textContent=finished?'Draft status':'Best available now';
-  document.querySelector('#recommendation-panel h2').textContent=finished?'Your picks are finished':'Recommendation';
-  document.querySelector('.clock-hero .eyebrow').textContent=complete?'Final board':'On the clock';
-  $('current-pick-hero').textContent=complete?'Draft complete':'Pick '+esc(currentPayload.current_pick);
-  $('next-pick-hero').textContent=complete?'All selections finished':
-    currentPayload.next_pick==null?timingLabel():'Next user pick '+esc(currentPayload.next_pick);
+  document.querySelector('.recommendation-label').textContent=finished?'Draft status':'Best fit';
+  $('fit-name').textContent=fit?fit.name:finished?'Your picks are finished':'No available players';
+  $('fit-value').textContent=fit?[fit.position, fit.team, fmt(fit.projected_points)+' projected pts'].filter(Boolean).join(' · '):'';
+  $('alternatives').hidden=!primary;
+  $('wait-panel').hidden=finished;
+  if(primary){
+    const chance=primary.availability_next_pick;
+    $('wait-value').textContent=availabilityLabel(chance);
+    $('wait-label').textContent=chance==null?'No later estimate':'Est. chance still available at pick '+currentPayload.next_pick;
+    const why=document.createElement('p');
+    why.textContent=primary.rationale+' VOR '+fmt(primary.vor)+
+      (currentPayload.runtime_state.your_ids.length?' · Roster utility '+fmt(primary.marginal_usable_points):'');
+    rec.appendChild(why);
+    for(const row of a.recommendation.fallbacks){
+      rec.appendChild(item(row,'projection gap '+fmt(row.expected_regret)));
+    }
+  }else{
+    $('wait-value').textContent='—';
+    $('wait-label').textContent='';
+    rec.textContent=complete?'Draft complete. Review your roster or save a snapshot.':
+      finished?'Keep marking the remaining selections as Taken.':'No available players.';
+    $('fit-value').textContent=rec.textContent;
+  }
+  $('roster-label').textContent='My roster ('+a.roster.length+')';
+  $('queue-label').textContent='Queue ('+a.queue.length+')';
+  $('roster').replaceChildren(...a.roster.map(row=>item(row,'mine')));
+  $('roster-counts').textContent=Object.entries(a.roster_position_counts).map(([k,v])=>k+' '+v).join(' · ')||'No players recorded';
+  $('queue').replaceChildren(...a.queue.map(row=>item(row,'queued')));
+  if(!a.queue.length)$('queue').textContent='Use Queue to watch a player.';
+  const slots=$('open-starters');
+  slots.replaceChildren();
+  for(const [slot,count] of Object.entries(currentPayload.open_starters)){
+    const tag=document.createElement('span');
+    tag.textContent=slot+' '+count;
+    slots.appendChild(tag);
+  }
+  if(!slots.childElementCount)slots.textContent='All starters covered';
+  renderTiming(a.timing_frontier);
+  renderCliffs(a.positional_cliffs);
+  renderComparative(a.comparative);
+}
+function normalized(value){
+  return String(value).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
+    .replace(/['’.\/-]/g,'').replace(/\s+/g,' ').trim();
+}
+let matches=[];
+let searchIndex=[];
+const filterCodes=new Set();
+function indexPlayers(rows){
+  filterCodes.clear();
+  searchIndex=rows.map(row=>{
+    const codes=[row.position,row.team,...(row.team_aliases||[])].filter(Boolean).map(normalized);
+    if(row.position==='DST')codes.push('def','defense');
+    for(const code of codes)filterCodes.add(code);
+    return {row,codes,name:normalized(row.name)};
+  });
+}
+function renderPlayers(){
+  const body=$('board');
+  body.replaceChildren();
+  if(!currentPayload)return;
+  const query=normalized($('player-search').value);
+  const terms=query.split(' ');
+  const filter=$('player-filter').value;
+  const queued=new Set(currentPayload.runtime_state.queue_ids);
+  const rows=currentPayload.decision_table;
+  matches=searchIndex.filter(({row,codes,name})=>{
+    if(filter==='queued'?!queued.has(row.espn_id):filter!=='all' && row.roster_status!==filter)return false;
+    if(!query || name===query)return true;
+    return terms.every(term=>filterCodes.has(term)?codes.includes(term):name.includes(term));
+  }).map(entry=>entry.row);
+  $('clear-search').hidden=!$('player-search').value;
+  $('no-matches').hidden=matches.length!==0;
+  $('match-count').textContent=matches.length+' of '+rows.length+' players';
+  const fragment=document.createDocumentFragment();
+  const complete=currentPayload.timing_status==='draft_complete';
+  const advice={draft_now:'Draft now',can_wait:'Can wait',ineligible:'No roster fit'};
+  for(const row of matches){
+    const tr=document.createElement('tr');
+    tr.dataset.playerId=String(row.espn_id);
+    const status=row.roster_status;
+    tr.dataset.owned=status;
+    const rank=cell(row.board_rank);
+    rank.className='rank';
+    const player=cell(row.name);
+    player.className='player';
+    const identity=document.createElement('small');
+    identity.textContent=[row.position,row.team].filter(Boolean).join(' · ');
+    player.appendChild(identity);
+    tr.append(rank,player);
+    const survival=availabilityLabel(row.availability_next_pick);
+    const values=[fmt(row.projected_points),fmt(row.vor),fmt(row.adp),survival];
+    for(const value of values){
+      const metric=cell(value);
+      metric.className='figure';
+      tr.appendChild(metric);
+    }
+    const label=row.recommendation===currentPayload.timing_status?timingLabel():Object.hasOwn(advice,row.recommendation)?advice[row.recommendation]:row.recommendation;
+    const state=cell((queued.has(row.espn_id)?'queued · ':'')+(status==='available'?label:status));
+    state.className='state';
+    const mobile=document.createElement('span');
+    mobile.className='mobile-metrics';
+    mobile.textContent='Proj '+values[0]+' · VOR '+values[1]+' · ADP '+values[2]+' · Next '+values[3];
+    state.appendChild(mobile);
+    const actions=document.createElement('td');
+    actions.className='actions';
+    for(const [type,label] of [['taken','Taken'],['mine','Mine'],['queue',queued.has(row.espn_id)?'Unqueue':'Queue']]){
+      const button=document.createElement('button');
+      button.type='button';
+      button.dataset.type=type;
+      button.dataset.action=type;
+      button.dataset.id=String(row.espn_id);
+      button.textContent=label;
+      button.setAttribute('aria-label',label+' · '+row.name+' · '+identity.textContent);
+      button.setAttribute('aria-pressed',String(type==='queue'?queued.has(row.espn_id):status===type));
+      button.disabled=complete && status==='available' && type!=='queue';
+      actions.appendChild(button);
+    }
+    tr.append(state,actions);
+    fragment.appendChild(tr);
+  }
+  body.appendChild(fragment);
+}
+function renderBoard(){
+  if(!currentPayload)return;
+  const complete=currentPayload.timing_status==='draft_complete';
+  const next=currentPayload.next_pick==null?timingLabel():'next pick '+currentPayload.next_pick;
+  const last=currentPayload.runtime_state.actions.at(-1);
+  const selected=last && currentPayload.decision_table.find(row=>row.espn_id===last.player_id);
+  const recent=selected?'#'+last.pick+' · '+selected.name+' · '+(last.disposition==='mine'?'Mine':'Taken'):'';
+  $('last-action').textContent=recent;
+  $('status').textContent=(complete?'Draft complete':'Current pick '+currentPayload.current_pick+' · '+next)
+    +' · '+currentPayload.decision_table.length+' validated players · '+recent+' '+currentPayload.persistence.message;
+  $('status').className='quiet';
+  if(currentPayload.persistence.status==='recovered')$('last-action').textContent=recent?'Recovered · '+recent:'Draft recovered';
+  $('current-pick-hero').textContent=complete?'Draft complete':'Pick '+currentPayload.current_pick;
+  $('set-slot').hidden=currentPayload.timing_status!=='slot_required';
+  $('next-pick-hero').textContent=complete || !$('set-slot').hidden?'':
+    currentPayload.next_pick==null?timingLabel():'Next pick '+currentPayload.next_pick;
+  indexPlayers(currentPayload.decision_table);
+  renderPlayers();
   renderHealth();
   renderAnalytics();
 }
+function clearSearch(){
+  $('player-search').value='';
+  $('player-filter').value='all';
+  document.querySelector('.table-wrap').scrollTop=0;
+}
+function setSettingsOpen(open){
+  $('settings-panel').hidden=!open;
+  $('settings-toggle').setAttribute('aria-expanded',String(open));
+}
+$('settings-toggle').addEventListener('click',()=>setSettingsOpen($('settings-panel').hidden));
+$('set-slot').addEventListener('click',()=>{setSettingsOpen(true);$('draft-slot').focus();});
+function findPlayers(){
+  renderPlayers();
+  document.querySelector('.table-wrap').scrollTop=0;
+}
+$('player-search').addEventListener('input',findPlayers);
+$('player-filter').addEventListener('change',findPlayers);
+$('clear-search').addEventListener('click',()=>{clearSearch();renderPlayers();$('player-search').focus();});
+document.addEventListener('keydown',event=>{
+  if(pending || !currentPayload || event.isComposing || event.ctrlKey || event.metaKey || event.altKey)return;
+  const search=$('player-search');
+  if(event.key==='/' && !event.target.matches('input, select, textarea')){
+    event.preventDefault();
+    search.focus();
+    search.select();
+  }else if(event.target===search && event.key==='Escape'){
+    event.preventDefault();
+    clearSearch();
+    renderPlayers();
+  }else if(event.target===search && event.key==='Enter'){
+    event.preventDefault();
+    if(event.repeat || !search.value.trim())return;
+    if(matches.length!==1 || matches[0].roster_status!=='available' || currentPayload.timing_status==='draft_complete'){
+      $('match-count').textContent='Choose a row to mark a pick';
+      return;
+    }
+    perform({type:'record',player_id:matches[0].espn_id,disposition:event.shiftKey?'mine':'taken'});
+  }
+});
+
 function notice(message){
   $('status').textContent=message;
   $('status').className='notice';
@@ -672,37 +1102,61 @@ async function submit(path, body){
       return;
     }
     if(clockDirty && path!=='/api/board' && body.action?.type!=='reset'){
+      setSettingsOpen(true);
       notice('Use Sync clock to confirm your settings before continuing.');
       return;
     }
     body.revision=(currentPayload||selectedLeague()).persistence.revision;
   }
+  const picking=body.action?.type==='record';
+  const focused=document.activeElement;
+  const activeSearch=focused===$('player-search');
+  const focusKey=focused?.dataset?.id;
+  const focusType=focused?.dataset?.type;
+
   pending=true;
+  if(picking)$('last-action').textContent='Saving pick…';
   const controls=[...$('ready').querySelectorAll('button:enabled, input:enabled, select:enabled')];
   for(const control of controls)control.disabled=true;
   $('ready').setAttribute('aria-busy','true');
   try{
     const result=await post(path, body);
     if(path==='/api/snapshot'){
+      $('status').className='toolbar-note';
       $('status').textContent='Snapshot written to '+result.path;
     }else{
       currentPayload=result;
       clockDirty=false;
+      if(picking || body.action?.type==='reset')clearSearch();
+      if(path==='/api/board' && !read)setSettingsOpen(false);
       setSettings(true);
       renderBoard();
+      if(picking || body.action?.type==='undo')window.scrollTo(0,0);
     }
-    $('status').className='';
+
   }catch(error){
     if(currentPayload && path==='/api/board' && !read){
       clockDirty=false;
       setSettings(true);
     }
+    if(picking)$('last-action').textContent='';
+    if(!currentPayload)setSettingsOpen(true);
     notice(error.message);
   }finally{
     for(const control of controls)control.disabled=false;
     showLeagueState();
     $('ready').setAttribute('aria-busy','false');
     pending=false;
+    if(activeSearch || picking){
+      $('player-search').focus({preventScroll:true});
+    }else if(focusKey){
+      const previous=$('board').querySelector('button[data-id="'+focusKey+'"][data-type="'+focusType+'"]');
+      (previous || $('player-search')).focus({preventScroll:true});
+    }else if(focused?.closest('#settings-panel') && $('settings-panel').hidden){
+      $('settings-toggle').focus({preventScroll:true});
+    }else if(focused && focused.isConnected && focused!==document.body){
+      focused.focus({preventScroll:true});
+    }
   }
 }
 function refresh(body=requestClock()){return submit('/api/board',body);}
@@ -713,9 +1167,14 @@ function loadLeague(){
   rememberLeague($('league').value);
   clockDirty=false;
   currentPayload=null;
+  searchIndex=[];
+  matches=[];
+  clearSearch();
+  $('last-action').textContent='';
   $('board').replaceChildren();
   $('draft-slot').value='';
   $('current-pick').value='';
+  $('status').className='toolbar-note';
   $('status').textContent='Loading league…';
   setSettings();
   showLeagueState();

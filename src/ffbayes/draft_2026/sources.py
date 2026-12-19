@@ -101,7 +101,7 @@ def _normalize_name(value: object) -> str:
     return name
 
 
-def _espn_team_abbreviations(value: object) -> set[str]:
+def espn_team_abbreviations(value: object) -> set[str]:
     team_id = pd.to_numeric(value, errors='coerce')
     if pd.isna(team_id):
         return set()
@@ -118,7 +118,7 @@ def _roster_match_agrees(
     if pd.isna(raw_team) or not str(raw_team).strip():
         raw_team = candidate.get('team_abbr')
     candidate_team = str(raw_team or '').strip().upper()
-    player_teams = _espn_team_abbreviations(player.get('pro_team_id'))
+    player_teams = espn_team_abbreviations(player.get('pro_team_id'))
     if require_team and (not candidate_team or not player_teams):
         return False
     if candidate_team and player_teams and candidate_team not in player_teams:
