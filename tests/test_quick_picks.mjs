@@ -106,5 +106,30 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   assert.equal(await page.evaluate(()=>document.activeElement.id),'player-search');
   await inside(search,390);
   assert.equal(await page.locator('#player-filter').inputValue(),'all');
+  // A single available player in a filtered list is insufficient when input
+  // normalizes to an empty query. Check the request boundary, not only the UI.
+  await first.locator('[data-action=queue]').click();
+  await page.locator('#queue-label').filter({hasText:'Queue (1)'}).waitFor();
+  await filter.selectOption('queued');
+  assert.equal(await page.locator('#board tr').count(),1);
+  const beforeEmpty = changes.length;
+  for (const key of ['Enter','Shift+Enter']) {
+    await search.fill('-');
+    await search.press(key);
+    assert.equal(await page.locator('#ready').getAttribute('aria-busy'),'false',
+      'empty search must never submit a queued player');
+    assert.equal(changes.length,beforeEmpty,'empty search must never mark a queued player');
+  }
+  await search.press('Escape');
+  const committed = await page.locator('#last-action').textContent();
+  assert.match(committed, /#3/);
+  await page.route('**/api/action',route=>route.fulfill({
+    status:409, json:{error:'Stale draft revision. Reload the board.'},
+  }),{times:1});
+  await page.locator('#board [data-owned=available]').last().locator('[data-action=mine]').click();
+  await page.locator('#status').filter({hasText:'Stale draft revision'}).waitFor();
+  await atPick(4);
+  assert.equal(await page.locator('#last-action').textContent(),committed);
+  await inside(page.locator('#status'),390);
   assert.deepEqual(errors,[]);
 });

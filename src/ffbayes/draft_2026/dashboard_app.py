@@ -1071,7 +1071,7 @@ document.addEventListener('keydown',event=>{
     renderPlayers();
   }else if(event.target===search && event.key==='Enter'){
     event.preventDefault();
-    if(event.repeat || !search.value.trim())return;
+    if(event.repeat || !normalized(search.value))return;
     if(matches.length!==1 || matches[0].roster_status!=='available' || currentPayload.timing_status==='draft_complete'){
       $('match-count').textContent='Choose a row to mark a pick';
       return;
@@ -1083,6 +1083,7 @@ document.addEventListener('keydown',event=>{
 function notice(message){
   $('status').textContent=message;
   $('status').className='notice';
+  $('status').scrollIntoView({block:'nearest'});
 }
 function showLeagueState(){
   const loaded=Boolean(currentPayload);
@@ -1115,6 +1116,7 @@ async function submit(path, body){
   const focusType=focused?.dataset?.type;
 
   pending=true;
+  const committedSummary=$('last-action').textContent;
   if(picking)$('last-action').textContent='Saving pick…';
   const controls=[...$('ready').querySelectorAll('button:enabled, input:enabled, select:enabled')];
   for(const control of controls)control.disabled=true;
@@ -1139,7 +1141,7 @@ async function submit(path, body){
       clockDirty=false;
       setSettings(true);
     }
-    if(picking)$('last-action').textContent='';
+    if(picking)$('last-action').textContent=committedSummary;
     if(!currentPayload)setSettingsOpen(true);
     notice(error.message);
   }finally{
