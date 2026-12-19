@@ -36,3 +36,5 @@ test('Interactive draft', () => import('./test_draft_2026_dashboard_browser.mjs'
 test('Hostile text', () => import('./test_draft_2026_dashboard_hostile.mjs'));
 test('Full player search and keyboard picks', () => import('./test_quick_picks.mjs'));
 test('Shared draft recovery and league identity', () => import('./test_dashboard_recovery.mjs'));
+test('Offline demo', () => import('./test_demo.mjs'));
+test('Dashboard port reuse across draft modes', () => import('./test_dashboard_mode.mjs'));

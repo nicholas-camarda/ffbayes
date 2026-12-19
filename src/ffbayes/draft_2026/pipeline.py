@@ -163,14 +163,14 @@ def _source_timestamp(value: object) -> pd.Timestamp:
 
 
 def _validate_manifests(
-    manifests: object, season: int, generated_at: pd.Timestamp
+    manifests: object, season: int, generated_at: pd.Timestamp, *, demo: bool = False
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
     if not isinstance(manifests, list) or len(manifests) != 2:
         raise OutputProvenanceError('Two source manifests are required for the season')
     for manifest, source, url, count_key in zip(
         manifests,
-        ('espn_fantasy_players', 'nflverse_rosters_via_nflreadpy'),
-        (ESPN_PLAYER_URL.format(season=season), _roster_url(season)),
+        ('synthetic_players', 'synthetic_roster') if demo else ('espn_fantasy_players', 'nflverse_rosters_via_nflreadpy'),
+        ('demo:players', 'demo:roster') if demo else (ESPN_PLAYER_URL.format(season=season), _roster_url(season)),
         ('reported_players', 'rows'),
     ):
         if not isinstance(manifest, Mapping) or manifest.get('source') != source or manifest.get('url') != url:
@@ -397,6 +397,7 @@ def build_dashboard_payload(
     coverage_report: Mapping[str, Any],
     players_sha256: str,
     code_revision: str,
+    demo: bool = False,
 ) -> dict[str, Any]:
     """Build a payload bound to exact source, profile, code, and board inputs."""
     profile_value = profile.to_dict()
@@ -485,11 +486,11 @@ def build_dashboard_payload(
         },
         'analytics': analytics,
     }
-    validate_output_provenance(payload)
+    validate_output_provenance(payload, demo=demo)
     return payload
 
 
-def validate_output_provenance(payload: Mapping[str, Any]) -> None:
+def validate_output_provenance(payload: Mapping[str, Any], *, demo: bool = False) -> None:
     """Fail closed when output and input provenance are inconsistent."""
     if payload.get('schema_version') != SCHEMA_VERSION:
         raise OutputProvenanceError('Unsupported dashboard schema version')
@@ -508,7 +509,7 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
     if not provenance.get('code_revision'):
         raise OutputProvenanceError('Code revision is missing')
     manifests = _validate_manifests(
-        provenance.get('source_manifests'), season, _source_timestamp(payload.get('generated_at'))
+        provenance.get('source_manifests'), season, _source_timestamp(payload.get('generated_at')), demo=demo
     )
     players_sha256 = provenance.get('players_sha256')
     if not _valid_digest(players_sha256) or provenance.get('inputs_sha256') != _input_evidence(

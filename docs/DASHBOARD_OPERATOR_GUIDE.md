@@ -4,10 +4,32 @@ This is the user-facing guide for a draft-day board. The repository is
 league-agnostic: the checked-in example profile is a template, and each user
 keeps their own league rules in an ignored local profile.
 
+[Setup](#first-time-setup) · [Rehearsal](#rehearse-before-draft-day) · [Live picks](#draft-day-workflow) · [Recovery](#resume-offline-or-start-with-updated-inputs) · [Export](#run-artifacts)
+
+## First-time setup
+
+1. Copy `config/leagues/example_2026.json` to
+   `config/leagues/my-league.local.json`.
+2. Edit the copy to match the league: team count, scoring, roster slots,
+   FLEX eligibility, bench/IR slots, and snake-draft settings.
+3. Leave `draft_slot` as `null` if the draft order is not known yet.
+4. Confirm the profile ID and season. Local `*.local.json` profiles are discovered
+   automatically. Use `--profile path/to/profile.json` when an explicit profile
+   list is preferred.
+
+The `.local.json` suffix is ignored by Git, so private league names and rules
+are not part of the public repository.
+
+## Rehearse before draft day
+
+Try the [two-pick walkthrough](DEMO.md#pick-1) first. Then test your own league in read-only preview with both public sources reachable. For an installed wheel, include the project root and profile shown in [installed setup](#installed-setup-and-season-rollover).
+
+Before recording, compare the league on the platform with your profile. The [offline league rules check](LEAGUE_RULES_CHECK.md#read-the-result) reads an authorized local settings file. Exit 0 covers only supported fields. Resolve differences or unverified fields (1) and invalid files (2) before relying on the board. Confirm draft order, scoring overrides, bonuses, FLEX eligibility, bench, IR and waiver rules by hand. The example omits offensive turnover penalties. Check interceptions and lost fumbles.
+
 ## Preview and start a draft
 
 ```bash
-ffbayes dashboard --year 2026
+ffbayes dashboard --year 2026 --project-root .
 ```
 
 The command opens a read-only preview using the public 2026 inputs. You can
@@ -17,33 +39,18 @@ a new file in an existing local directory with the explicit option below.
 
 ```bash
 mkdir -p runtime/draft_inputs
-ffbayes dashboard --year 2026 \
+ffbayes dashboard --year 2026 --project-root . \
   --profile config/leagues/my-league.local.json \
   --save-input-snapshot runtime/draft_inputs/my-draft.json
 ```
 
 The dashboard validates the player universe, projections, ADP, replacement depth,
-and league profiles before opening. It uses the checked-out scoring code, which
-must match its Git revision. Keep the input file with the draft for offline
+and league profiles before opening. In a source checkout, scoring code must match its Git revision. Keep the input file with the draft for offline
 replay.
-
-## First-time setup
-
-1. Copy `config/leagues/example_2026.json` to
-   `config/leagues/my-league.local.json`.
-2. Edit the copy to match the league: team count, scoring, roster slots,
-   FLEX eligibility, bench/IR slots, and snake-draft settings.
-3. Leave `draft_slot` as `null` if the draft order is not known yet.
-4. Start the draft using the command above. Local `*.local.json` profiles are discovered
-   automatically. Use `--profile path/to/profile.json` when an explicit profile
-   list is preferred.
-
-The `.local.json` suffix is ignored by Git, so private league names and rules
-are not part of the public repository.
 
 ## Installed setup and season rollover
 
-A wheel needs an existing writable project directory and your own league
+Outside the demo, a wheel needs an existing writable project directory and your own league
 configuration. Put the configured profile at
 `config/leagues/my-league.local.json` inside that directory. Run these from
 the directory, one session at a time. Omit the last flag for a read-only preview.
@@ -59,6 +66,8 @@ configuration and runtime, including when launched from a linked checkout.
 A wheel identifies the installed Python source by digest. A checkout verifies
 the running package against its own Git commit. Preserve the original version
 and installation type for replay.
+
+After starting with `--record`, stop the server with Ctrl+C, run the matching `--resume` command and check the league, slot, clock and roster before the first live pick. Replay keeps the original projections.
 
 Use the same profile IDs and files on restart. The automatic input filename
 depends on the season and sorted set of profile IDs. Each league gets an
@@ -107,7 +116,10 @@ with the same season and league IDs.
 5. For an ownership correction, find the recorded player and select the
    correct action. To replace the latest selection, choose **Undo last pick**.
    You can move within an unrecorded gap after the latest selection. Moving
-   the clock back cannot erase a pick.
+   the clock back cannot erase a pick. When out of sync, compare the last
+   selection with the platform and enter missing picks in order. Use **Sync clock**
+   for the next overall number. Skipping numbers leaves those players available
+   until recorded.
 6. Expand **Why this pick & alternatives** or the analysis below the board for
    more detail. Open **League & clock** to save a private snapshot or start over.
 
@@ -119,14 +131,6 @@ You can still correct ownership, undo a pick or save a snapshot.
 The board autosaves each clock change, queue update, selection, correction, and
 undo. Reloading the browser keeps the running dashboard's saved state.
 
-Before the draft, compare your local profile with the league settings on the
-platform. The [offline league rules check](LEAGUE_RULES_CHECK.md) can compare
-supported fields against an authorized local copy. Check scoring weights,
-team count, snake order, starter and FLEX slots, bench, IR and waiver rules.
-The example has no offensive turnover
-penalties. Verify how your league scores interceptions and lost fumbles
-before using it. Check injuries and late news separately.
-
 Each profile has independent draft state. Changing the selected league does not
 carry over slot, pick, taken IDs, roster IDs, or queue IDs.
 
@@ -136,7 +140,7 @@ After closing the dashboard, restart with the original input snapshot, local
 profile and code revision.
 
 ```bash
-ffbayes dashboard --year 2026 \
+ffbayes dashboard --year 2026 --project-root . \
   --profile config/leagues/my-league.local.json \
   --input-snapshot runtime/draft_inputs/my-draft.json
 ```
@@ -182,8 +186,11 @@ require their original application version for historical operation.
 - Output/provenance digests that connect the board to the current inputs,
   profile, runtime state, and code revision.
 
-If a required source or check fails, the page shows a blocked state. Loading an
-older source snapshot requires the explicit offline command.
+If **Blocked** names ESPN or nflverse, check connectivity, season and the reported
+field. Retry fresh preview once the source is available. During a recorded
+draft, resume with the matching original package and verify the last pick.
+If you lack a verified save, track picks on the platform until the source
+recovers, then enter missed picks in order. A new fetch can change rankings.
 
 ## Run artifacts
 
@@ -211,7 +218,7 @@ restore a verified copy. Reload open tabs after every dashboard restart.
 
 ## Related documentation
 
-- [Metric reference](METRIC_REFERENCE.md) — definitions and equations.
+- [Methods](METRIC_REFERENCE.md#scoring) — definitions and worked examples.
 - [Data lineage and paths](DATA_LINEAGE_AND_PATHS.md) — sources and provenance.
 - [Output examples](OUTPUT_EXAMPLES.md) — payload fields and snapshot shape.
 - [Technical deep dive](TECHNICAL_DEEP_DIVE.md) — implemented calculation flow.
