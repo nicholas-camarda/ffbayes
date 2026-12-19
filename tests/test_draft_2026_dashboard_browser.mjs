@@ -89,6 +89,66 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   await page.waitForFunction(() => document.querySelector('#status')?.textContent?.includes('Current pick 1') && document.querySelector('#status')?.textContent?.includes('prior state archived'));
   if (await page.locator('#draft-slot').inputValue() !== '9') throw new Error('Reset did not preserve the selected draft slot');
 
+  // Two tabs start from the same state. A late undo must not remove a newer pick.
+  const missing = await page.request.post(new URL('/api/action', page.url()).href, {
+    data: {profile_id: 'family', action: {type: 'undo'}},
+  });
+  if (missing.status() !== 400 || !(await missing.json()).error.includes('revision')) throw new Error('Unversioned browser write accepted');
+  const other = await browser.newPage();
+  await other.goto(page.url(), { waitUntil: 'networkidle' });
+  await other.locator('#league').selectOption('family');
+  await other.waitForFunction(() => document.querySelector('#draft-slot').value === '9');
+  const current = page.locator('#current-pick');
+  await current.fill('152');
+  await page.locator('#sync-clock').click();
+  await page.waitForFunction(() => document.querySelector('#next-pick-hero').textContent === 'Your last turn');
+  if ((await page.locator('#board').textContent()).includes('slot required')) throw new Error('Known slot shown as missing');
+  const target = page.locator('#board tr').first().locator('button[data-action="mine"]');
+  await target.evaluate(button => { button.click(); button.click(); });
+  await page.waitForFunction(() => document.querySelector('#current-pick').value === '153');
+  if (await page.locator('#next-pick-hero').textContent() !== 'No later pick') throw new Error('Final turn was mislabelled');
+  await other.locator('#undo').click();
+  await other.locator('#status').filter({hasText: 'Reload'}).waitFor();
+  await other.reload({waitUntil: 'networkidle'});
+  if (await other.locator('#current-pick').inputValue() !== '153') throw new Error('Stale undo consumed a pick');
+  await other.locator('#current-pick').fill('152');
+  await other.locator('#sync-clock').click();
+  await other.locator('#status').filter({hasText: 'Undo last pick'}).waitFor();
+  if (await other.locator('#current-pick').inputValue() !== '153') throw new Error('Rejected rewind changed the visible pick');
+  await other.close();
+
+  await current.fill('160');
+  await page.locator('#sync-clock').click();
+  await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();
+  await page.locator('#board button[data-action="taken"]:enabled').nth(1).click();
+  await page.locator('#current-pick-hero').filter({hasText: 'Draft complete'}).waitFor();
+  if (!(await page.locator('#recommendation').textContent()).includes('Draft complete')) throw new Error('Completed draft still recommends a player');
+  if (await page.locator('#board button[data-action="taken"]:disabled').count() < 1) throw new Error('Complete draft permits a new pick');
+  await page.locator('#undo').click();
+  await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();
+
   if (consoleErrors.length) throw new Error(`Browser console errors: ${consoleErrors.join('; ')}`);
+  // A blocked league must never display or reset the previously visible board.
+  await page.locator('#league').selectOption('recovery');
+  await page.locator('#status').filter({hasText: 'unreadable'}).waitFor();
+  for (const panel of ['#recommendation-panel', '#roster-panel', '#board-panel', '#timing-frontier', '#freshness-panel', '#current-pick-hero']) {
+    if (await page.locator(panel).isVisible()) throw new Error('Previous league still visible in blocked state: '+panel);
+  }
+  if (await current.inputValue() !== '' || await page.locator('#draft-slot').inputValue() !== '') throw new Error('Previous league clock still visible');
+  if (await page.locator('#undo').isEnabled() || await page.locator('#snapshot').isEnabled()) throw new Error('Blocked draft accepts actions');
+  let confirmation;
+  page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.dismiss(); });
+  await page.locator('#new-draft').click();
+  if (!confirmation?.includes('recovery')) throw new Error('Reset prompt must identify the selected league');
+  await page.locator('#league').selectOption('family');
+  await page.locator('#status').filter({hasText: 'Current pick 160'}).waitFor();
+  if (!await page.locator('#roster-panel').isVisible() || !await page.locator('#undo').isEnabled()) throw new Error('Healthy league did not recover');
+  await page.locator('#league').selectOption('recovery');
+  await page.locator('#status').filter({hasText: 'unreadable'}).waitFor();
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#new-draft').click();
+  await page.locator('#status').filter({hasText: 'prior state archived'}).waitFor();
+  if (await current.inputValue() !== '1' || !await page.locator('#board-panel').isVisible()) throw new Error('Confirmed reset did not reopen this league');
+
   console.log('2026 interactive dashboard browser smoke passed');
 });

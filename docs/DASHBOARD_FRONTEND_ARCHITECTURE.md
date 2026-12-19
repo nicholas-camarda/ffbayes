@@ -17,7 +17,7 @@ serves one self-contained page. Its endpoints are:
 - `GET /api/leagues` — sanitized profile metadata.
 - `POST /api/board` — initial board or an explicit clock/slot synchronization.
 - `POST /api/action` — one server-authoritative `record`, `queue`, `undo`, or
-  `sync` transition followed by one validated recalculation.
+  `sync` or confirmed `reset` transition followed by one validated recalculation.
 - `POST /api/snapshot` — atomic export of the validated payload.
 
 The service loads one `FreshInputs` snapshot for the run. It stores one
@@ -25,8 +25,14 @@ immutable-style `DraftState` per profile: the draft slot, a current overall
 pick starting at 1, ordered actions, and an independent queue. Taken/Mine
 records advance the clock once; correcting an existing action does not advance;
 Queue never advances; Undo removes the latest action and restores its pick.
-A mutation is committed only after board construction, payload creation, and
-provenance validation succeed.
+Recorded picks increase strictly and precede the current clock. Gaps are
+allowed. A mutation commits only after validation and atomic file replacement.
+
+For the first read, send only `profile_id` to `/api/board`. For changes or
+snapshots, include the latest `persistence.revision` as `revision`. A stale
+tab must reload. If a separate dashboard process changed the file, restart
+the service. A confirmed reset preserves the prior file under `archive/`
+inside the checkpoint directory before replacing its active name.
 
 ## Browser responsibilities
 

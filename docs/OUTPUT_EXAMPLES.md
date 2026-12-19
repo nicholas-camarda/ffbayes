@@ -25,6 +25,7 @@ only.
   },
   "current_pick": 4,
   "next_pick": 21,
+  "timing_status": "active",
   "runtime_state": {
     "draft_slot": 4,
     "current_pick": 4,
@@ -87,6 +88,11 @@ values, action history, coverage status, source timestamps, analytics sections,
 and provenance digests. A new state starts at overall pick 1. If no draft slot
 has been entered, availability is `null` and recommendations are
 `slot_required`; the payload must not contain a guessed neutral probability.
+
+The derived `timing_status` describes the clock. With a known slot, a null
+next pick can mean your last turn, that you have no later pick or that the
+draft is complete. The board stops suggesting players after your final turn.
+See the [metric reference](METRIC_REFERENCE.md) for an example.
 
 The payload is a validated decision aid generated from the current input
 snapshot. Missing canonical comparative metrics, projections, scarcity, or

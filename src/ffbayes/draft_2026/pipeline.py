@@ -18,7 +18,8 @@ import pandas as pd
 import requests
 from nflreadpy.config import CacheMode, get_config, update_config
 
-from ffbayes.draft_2026.engine import build_draft_board
+from ffbayes.draft_2026.draft_state import DraftAction, DraftState
+from ffbayes.draft_2026.engine import build_draft_board, timing_status
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
 from ffbayes.draft_2026.sources import (
     CoverageRequirements,
@@ -105,6 +106,7 @@ def _build_analytics(
     replacement: Mapping[str, Any],
     source_manifests: Sequence[Mapping[str, Any]],
     generated_at: str,
+    timing: str,
 ) -> dict[str, Any]:
     """Build the rich visual contract from canonical board values only."""
     if any('is_available' not in row for row in decision_table):
@@ -112,7 +114,8 @@ def _build_analytics(
     available = [
         row
         for row in decision_table
-        if row['is_available'] and row.get('is_draftable', True)
+        if timing not in ('no_later_pick', 'draft_complete')
+        and row['is_available'] and row.get('is_draftable', True)
     ]
     available.sort(key=lambda row: int(row.get('board_rank', 10**9)))
     primary = available[0] if available else None
@@ -346,12 +349,14 @@ def build_dashboard_payload(
         runtime_state[key] = sorted({int(value) for value in runtime_state.get(key, [])})
     generated_at = datetime.now(timezone.utc).isoformat()
     source_manifests = [dict(source_manifest), dict(roster_manifest)]
+    timing = timing_status(profile, runtime_state['current_pick'], board.attrs.get('next_pick'))
     analytics = _build_analytics(
         decision_table,
         runtime_state,
         board.attrs['replacement'],
         source_manifests,
         generated_at,
+        timing,
     )
     payload = {
         'schema_version': SCHEMA_VERSION,
@@ -360,6 +365,7 @@ def build_dashboard_payload(
         'league_profile': profile_value,
         'current_pick': runtime_state.get('current_pick'),
         'next_pick': board.attrs.get('next_pick'),
+        'timing_status': timing,
         'runtime_state': runtime_state,
         'replacement': board.attrs['replacement'],
         'coverage_report': dict(coverage_report),
@@ -449,38 +455,31 @@ def validate_output_provenance(payload: Mapping[str, Any]) -> None:
     actions = runtime_state.get('actions', [])
     if not isinstance(actions, list):
         raise OutputProvenanceError('Runtime state action history is invalid')
-    action_ids: set[int] = set()
-    for action in actions:
-        if not isinstance(action, Mapping):
-            raise OutputProvenanceError('Runtime state action is invalid')
-        player_id = action.get('player_id')
-        pick = action.get('pick')
-        if (
-            isinstance(pick, bool)
-            or not isinstance(pick, int)
-            or pick < 1
-            or
-            isinstance(player_id, bool)
-            or not isinstance(player_id, int)
-            or player_id == 0
-            or player_id in action_ids
-            or action.get('disposition') not in ('mine', 'taken')
-        ):
-            raise OutputProvenanceError('Runtime state action is invalid')
-        action_ids.add(player_id)
-    if actions:
-        action_taken = {
-            int(action['player_id'])
-            for action in actions
-            if action['disposition'] == 'taken'
-        }
-        action_mine = {
-            int(action['player_id'])
-            for action in actions
-            if action['disposition'] == 'mine'
-        }
-        if action_taken != set(taken_ids) or action_mine != set(your_ids):
-            raise OutputProvenanceError('Runtime state actions disagree with derived IDs')
+    if not all(isinstance(action, Mapping) for action in actions):
+        raise OutputProvenanceError('Runtime state action is invalid')
+    try:
+        league = LeagueProfile.from_mapping(profile)
+        if current_pick > league.total_draft_picks() + 1:
+            raise ValueError('Pick exceeds the configured draft')
+        state = DraftState(
+            draft_slot=runtime_state.get('draft_slot'),
+            current_pick=current_pick,
+            actions=tuple(
+                DraftAction(action['pick'], action['player_id'], action['disposition'])
+                for action in actions
+            ),
+            queue_ids=tuple(queue_ids),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OutputProvenanceError(f'Runtime state history is invalid. {exc}') from exc
+    if state.draft_slot != league.draft_slot:
+        raise OutputProvenanceError('Runtime draft slot disagrees with the league profile')
+    if 'timing_status' in payload and payload['timing_status'] != timing_status(
+        league, current_pick, payload.get('next_pick')
+    ):
+        raise OutputProvenanceError('Draft timing disagrees with the recorded state')
+    if sorted(state.taken_ids) != sorted(taken_ids) or sorted(state.your_ids) != sorted(your_ids):
+        raise OutputProvenanceError('Runtime state actions disagree with derived IDs')
     for row in table:
         if not isinstance(row, Mapping):
             raise OutputProvenanceError('Decision table row is invalid')
@@ -503,11 +502,18 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
     """Render a self-contained, read-only board for the validated payload."""
     validate_output_provenance(payload)
     title = html.escape(str(payload['league_profile']['league_name']))
+    timing_label = {
+        'slot_required': 'Draft slot required',
+        'last_turn': 'Your last turn',
+        'no_later_pick': 'No later pick',
+        'draft_complete': 'Draft complete',
+        'active': 'Unavailable',
+    }[timing_status(LeagueProfile.from_mapping(payload['league_profile']), payload['current_pick'], payload['next_pick'])]
     rows = []
     for player in payload['decision_table'][:100]:
         availability = player.get('availability_next_pick')
         availability_text = (
-            'Draft slot required'
+            timing_label
             if availability is None
             else f'{float(availability):.0%}'
         )
@@ -552,7 +558,7 @@ def render_dashboard_html(payload: Mapping[str, Any]) -> str:
 <title>{title} 2026 Draft Board</title>
 <style>body{{font-family:system-ui;margin:2rem;background:#07111f;color:#f8fafc}}table{{border-collapse:collapse;width:100%}}th,td{{padding:.55rem;border-bottom:1px solid #334155;text-align:left}}th{{position:sticky;top:0;background:#0f172a}}.meta{{color:#94a3b8}}</style></head>
 <body><h1>{title} — 2026 Draft Board</h1>
-<p class="meta">Generated {html.escape(str(payload['generated_at']))}; next pick {payload['next_pick'] if payload['next_pick'] is not None else 'slot required'}; validated current inputs only.</p>
+<p class="meta">Generated {html.escape(str(payload['generated_at']))}; next pick {payload['next_pick'] if payload['next_pick'] is not None else timing_label}; validated current inputs only.</p>
 <section id="recommendation-panel"><h2>Recommendation and evidence</h2><p>{primary_text}</p></section>
 <section id="positional-cliffs"><h2>Positional cliffs</h2><ul>{cliff_rows}</ul></section>
 <table id="draft-board"><thead><tr><th>Rank</th><th>Player</th><th>Pos</th><th>Proj</th><th>VOR</th><th>ADP</th><th>Next-pick availability</th><th>Action</th></tr></thead>

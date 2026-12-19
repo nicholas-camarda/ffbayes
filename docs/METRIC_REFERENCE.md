@@ -74,9 +74,15 @@ approximation centered at ADP with:
 availability = 1 - Φ((q - ADP) / σ)
 ```
 
-The action is `draft_now` when availability is below `0.35`, otherwise
-`can_wait`. Without a runtime draft slot, availability is null and the action
-is `slot_required`; the system never substitutes a mechanical 50% value.
+When a later pick exists, the action is `draft_now` below `0.35` availability
+and `can_wait` otherwise. A missing estimate remains null. The board shows
+`slot_required` for an unknown slot, `last_turn` on your final turn and
+`no_later_pick` while others finish. After the final selection it shows
+`draft_complete` and stops recommending players.
+
+In a ten-team, sixteen-round snake draft, slot nine picks at 152 in the
+last round. There is no later turn at which to estimate availability.
+Picks 153 through 160 still count toward the other teams' rosters.
 
 ## Draft state
 

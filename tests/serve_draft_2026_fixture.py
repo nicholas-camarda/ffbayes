@@ -18,13 +18,15 @@ inputs = FreshInputs(
     players=players,
     coverage={'status': 'passed', 'rows': len(players)},
 )
+checkpoints = Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-'))
+(checkpoints / '2026-recovery.json').write_text('{bad', encoding='utf-8')
 service = DashboardService(
     inputs,
-    [_profile('bill', 2), _profile('family', 1)],
+    [_profile('bill', 2), _profile('family', 1), _profile('recovery', 1)],
     project_root=Path.cwd(),
     run_root=Path.cwd() / 'runtime' / 'runs' / 'browser-fixture',
     code_revision='browser-fixture',
-    checkpoint_root=Path(tempfile.mkdtemp(prefix='ffbayes-browser-checkpoint-')),
+    checkpoint_root=checkpoints,
 )
 server = create_http_server(service, 0)
 print(f'PORT={server.server_address[1]}', flush=True)
