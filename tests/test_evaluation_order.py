@@ -387,3 +387,26 @@ def test_duplicate_player_time_column():
         baselines.evaluate_baselines(
             frame, profile, policies=['adp'], source_manifests=sources, cutoff=cutoff
         )
+
+
+@pytest.mark.parametrize('field', ['available_at', 'projection_as_of', 'adp_as_of', 'adp_updated_at'])
+@pytest.mark.parametrize('bad', [None, '', 'invalid', '2026-08-22T12:00:00', '2026-08-22T08:00:00.000001-04:00'])
+def test_optional_source_times_reject_invalid_declarations(field, bad):
+    data = declared_input()
+    data['source_manifests'][0][field] = bad
+    with pytest.raises(rolling.TemporalLeakageError, match=field):
+        run_declared(data)
+
+
+def test_optional_source_times_preserve_valid_metadata_and_picks():
+    data = declared_input()
+    control = run_declared(data)
+    data['source_manifests'][0].update(
+        published_at='2026-08-22T11:30:00Z', available_at=OFFSET,
+        projection_as_of=INSTANT, adp_as_of=OFFSET, adp_updated_at=INSTANT,
+        provider_note='retained verbatim',
+    )
+    result = run_declared(data)
+    assert result.manifest['temporal_status'] == 'declared_timestamps_validated'
+    assert result.manifest['source_manifests'] == data['source_manifests']
+    assert result.simulations == control.simulations

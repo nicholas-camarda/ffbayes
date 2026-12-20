@@ -89,7 +89,7 @@ class SnapshotManifest:
         )
 
 
-_ROW_TIMES = (
+_DECLARED_TIMES = (
     'as_of', 'published_at', 'available_at', 'projection_as_of',
     'adp_as_of', 'adp_updated_at', 'fetched_at',
 )
@@ -103,7 +103,7 @@ def validate_as_of_inputs(
 ) -> None:
     """Validate every declared feature time, including additional caller fields."""
     cutoff_value = _timestamp(cutoff, 'evaluation cutoff')
-    names = tuple(dict.fromkeys(_ROW_TIMES + timestamp_fields))
+    names = tuple(dict.fromkeys(_DECLARED_TIMES + timestamp_fields))
     for index, record in enumerate(records):
         for required in ('projection_as_of', 'adp_as_of'):
             if required not in record:
@@ -144,7 +144,11 @@ def evaluation_manifest(
         declaration = SnapshotManifest(**{key: source[key] for key in required})
         if cutoff is None:
             raise TemporalLeakageError('source declarations require a cutoff')
-        declaration.validate(cutoff)
+        cutoff_value = _timestamp(cutoff, 'evaluation cutoff')
+        declaration.validate(cutoff_value)
+        # The full declaration is retained, including times outside the required schema.
+        extra_times = (name for name in _DECLARED_TIMES if name in source and name not in required)
+        _validate_times(source, cutoff_value, extra_times, declaration.source)
         identity = declaration.source.strip().casefold()
         if identity in seen:
             raise TemporalLeakageError('duplicate source declaration')
