@@ -135,3 +135,50 @@ outcome evaluation still need those data and are not implemented here.
 ESPN IDs are nonzero signed integers. Negative defense IDs are preserved through
 valuation, evaluation, selections, queues, snapshots, and checkpoint recovery.
 Draft slots and overall pick numbers remain positive integers.
+
+## Historical game inventory for analysts
+
+Run locally on a stable UTF-8 CSV before considering an outcome join.
+
+```bash
+PYTHONPATH=src python -m ffbayes.evaluation.inventory --input games.csv
+```
+
+The command reads one file and prints aggregate JSON. Required columns are
+`Season,PlayerID,Tm,G#,Date,Opp,FantPt,FantPtPPR`. Only lowercase `adp` is
+optional for the audit. Unused columns may differ by case, such as
+`Position` and `position`. Exact duplicates anywhere and competing names for
+consumed fields (ignoring case and surrounding spaces) fail. Blank headers,
+wrong row widths, empty input, invalid four-digit seasons and detected file
+changes during reading stop the report with an error code and exit status 2.
+A syntactically complete partial export can still pass.
+
+Read `rows` as available game records. `draft_count` is unknown. Only observed
+years appear under `seasons`. Within each year, ADP counts cover all rows,
+including repeats. `adp_status` distinguishes an absent column, all missing
+values, invalid observations without positives, and flat or varied positive
+values. Check missing and invalid counts even with varied ADP. Nonpositive
+and nonfinite entries are invalid. `adp_mode_count` counts the most common
+positive value without disclosing it. These rows cannot establish eligible
+player shares, market freshness, source authenticity or draft-time knowledge.
+No season is selected, joined, used for fitting or weighted.
+
+- Fields are trimmed. Player IDs and teams match as exact text, preserving
+  leading zeros. A blank ID or team or invalid positive integer game number
+  contributes to `missing_key_rows`. Dates accept YYYY-MM-DD or M/D/YYYY.
+  Only blanks count as undated. Invalid dates and missing or invalid numeric
+  outcomes also exclude rows from comparison. These diagnostics overlap.
+  `excluded_rows` counts their union with missing keys once.
+- Within a season, player, team and game number, a possible pair requires
+  one dated and one undated row with equal numeric scores in both columns.
+  Known opponents must agree. A blank opponent permits a possible match.
+  Repeats on each side and conflicting dates, known opponents or point totals
+  count distinct game keys independently across comparison rows.
+- `possible_pairs` measures maximum disjoint capacity. `unmatched_rows` have
+  no compatible counterpart. `excess_rows` count remaining candidates beyond
+  capacity. Thus `rows = excluded_rows + unmatched_rows + excess_rows + 2 * possible_pairs`.
+  If any row has multiple options, `ambiguous_rows` counts all candidates
+  in that key and score group and `ambiguous_keys` counts the key once.
+  One dated row and two identical undated candidates give one possible pair,
+  one excess row and three ambiguous rows. No row is chosen or removed.
+  Resolve identity conflicts and explain unmatched records before joining.
