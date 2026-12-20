@@ -12,6 +12,7 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
   for (const panel of ['#recommendation-panel', '#timing-frontier', '#positional-cliffs', '#comparative-explainer', '#roster-panel', '#queue-panel', '#freshness-panel', '#provenance-details']) {
     await page.locator(panel).waitFor({ state: 'visible' });
   }
+  assert.equal(await page.locator('#adp-summary').textContent(), '20 ADP values tied · 6/290 eligible each (2.1%)');
   if (await page.locator('#provenance-details').getAttribute('open') !== null) throw new Error('Technical provenance should be collapsed by default');
   if (await page.locator('#provenance').isVisible()) throw new Error('Raw provenance JSON should not be prominent by default');
   if ((await page.locator('#freshness').textContent()).includes('{')) throw new Error('Data health should be human-readable, not raw JSON');
@@ -233,3 +234,21 @@ await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) =
     await page.close();
   }
 });
+
+
+await withDashboard('tests/serve_draft_2026_fixture.py', async (browser, port) => {
+  const page = await browser.newPage();
+  await page.goto(`http://127.0.0.1:${port}/`, {waitUntil: 'networkidle'});
+  await page.locator('#analysis > summary').click();
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({width, height: 844});
+    const summary = page.locator('#adp-summary');
+    assert.equal(await summary.textContent(), 'Most frequent ADP 10.5 · 289/290 eligible (99.7%)');
+    assert.equal(await summary.isVisible(), true);
+    assert.equal(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    assert.match(await page.locator('#freshness-metrics').textContent(), /100%/);
+    if (process.env.HEALTH_CAPTURES) await page.locator('#freshness-panel').screenshot({
+      path: `${process.env.HEALTH_CAPTURES}/health-${width}.png`,
+    });
+  }
+}, { FFBAYES_FIXTURE_ONE_OUTLIER: '1' });

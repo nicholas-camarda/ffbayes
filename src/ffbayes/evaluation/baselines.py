@@ -38,7 +38,7 @@ from ffbayes.evaluation import static_v1
 from ffbayes.evaluation.rolling import (
     evaluation_digest,
     evaluation_manifest,
-    validate_as_of_inputs,
+    validate_cutoff_aliases,
 )
 from ffbayes.storage import publish
 
@@ -102,6 +102,8 @@ Policy = Callable[[pd.DataFrame, pd.DataFrame, LeagueProfile, int, int], int]
 
 
 def _validate_players(players: pd.DataFrame) -> pd.DataFrame:
+    if not players.columns.is_unique:
+        raise EvaluationInputError('duplicate player columns')
     required = {'espn_id', 'position', 'projected_points', 'adp'}
     missing = sorted(required.difference(players.columns))
     if missing:
@@ -459,7 +461,7 @@ def evaluate_baselines(
         raise EvaluationInputError(
             'as-of evaluation requires cutoff; use explicit synthetic mode for fixtures'
         )
-    if synthetic and (cutoff or source_manifests):
+    if synthetic and (cutoff is not None or source_manifests):
         raise EvaluationInputError(
             'synthetic mode cannot claim as-of source provenance'
         )
@@ -471,12 +473,9 @@ def evaluate_baselines(
             raise EvaluationInputError(
                 'as-of player rows require matching projection_season'
             )
-        validate_as_of_inputs(frame.to_dict(orient='records'), cutoff)
-    source_values = tuple(dict(value) for value in source_manifests)
+    source_values = tuple(source_manifests)
     if cutoff and not source_values:
-        raise EvaluationInputError(
-            'verified as-of evaluation requires source_manifests with timestamps and hashes'
-        )
+        raise EvaluationInputError('as-of evaluation requires source_manifests with timestamps and hashes')
     policies = tuple(policies)
     if not policies:
         raise EvaluationInputError('evaluation requires at least one focal policy')
@@ -536,12 +535,22 @@ def evaluate_baselines(
     return EvaluationResult(manifest=manifest, simulations=simulations)
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise EvaluationInputError(f'duplicate JSON key: {key}')
+        result[key] = value
+    return result
+
+
 def _load_json_input(
     raw: bytes,
 ) -> tuple[pd.DataFrame, LeagueProfile, list[dict[str, Any]], str | None]:
-    value = json.loads(raw.decode('utf-8'))
+    value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
     if not isinstance(value, Mapping):
         raise EvaluationInputError('evaluation input must be a JSON object')
+    validate_cutoff_aliases(value, value.get('cutoff'), top_level=True)
     profile_value = value.get('profile', value.get('league_profile'))
     if not isinstance(profile_value, Mapping):
         raise EvaluationInputError('evaluation input requires profile')
@@ -553,13 +562,15 @@ def _load_json_input(
     rows = value.get('players')
     if not isinstance(rows, list) or not rows:
         raise EvaluationInputError('evaluation input requires a non-empty players list')
-    manifests = value.get('source_manifests') or []
-    if not isinstance(manifests, list):
+    if not all(isinstance(row, Mapping) for row in rows):
+        raise EvaluationInputError('players must contain objects')
+    manifests = value.get('source_manifests', [])
+    if not isinstance(manifests, list) or not all(isinstance(item, dict) for item in manifests):
         raise EvaluationInputError('source_manifests must be a list')
     return (
         pd.DataFrame(rows),
         profile,
-        [dict(item) for item in manifests],
+        manifests,
         value.get('cutoff'),
     )
 

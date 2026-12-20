@@ -495,3 +495,68 @@ def test_consecutive_advice_survives_offline_resume_and_export(automatic_draft, 
     assert after['timing_status'] == 'active'
     with pytest.raises(dashboard_app.DashboardRequestError, match='Reload'):
         resumed.write_snapshot(stale)
+
+
+def test_flat_shallow_record_and_preview_leave_no_state(automatic_draft, tmp_path, monkeypatch, capsys):
+    launch, services = automatic_draft
+    raw, _, roster = _synthetic_sources()
+    raw['players'] = raw['players'][:3]
+    for row in raw['players']:
+        row['ownership']['averageDraftPosition'] = 9
+    monkeypatch.setattr(pipeline, 'fetch_espn_player_payload', lambda year: (raw, _espn_manifest(raw)))
+    monkeypatch.setattr(pipeline, '_load_fresh_roster', lambda year: roster)
+    assert launch('--record', 'one') == 2
+    message = capsys.readouterr().out
+    assert launch('--fresh', 'one') == 0
+    for detail in (message, services[-1].status_payload()['error']):
+        assert 'inadequate' in detail and 'flat' in detail and '3/3 eligible (100.0%)' in detail
+    assert not (tmp_path / 'runtime').exists()
+
+
+@pytest.mark.parametrize(('clock', 'failure'), [
+    ('2026-08-11T00:00:00Z', 'future'),
+    ('2026-08-29T00:00:00Z', 'roster'),
+    ('2026-08-22T20:00:00-04:00', None),
+])
+@pytest.mark.parametrize('offline', [False, True])
+def test_sequential_capture_clocks(tmp_path, monkeypatch, clock, failure, offline):
+    install_synthetic_sources(2026, monkeypatch)
+    inputs = pipeline.load_fresh_inputs(2026)
+    path = tmp_path / 'capture.json'
+    pipeline.save_input_snapshot(path, inputs, 2026)
+    package = json.loads(path.read_bytes())
+    source = package['source_manifests'][0]
+    source['fetched_at'] = clock
+    monkeypatch.setattr(pipeline, 'fetch_espn_player_payload', lambda _: (inputs.payload, source))
+
+    def load():
+        return pipeline._read_input_snapshot(package, 2026) if offline else pipeline.load_fresh_inputs(2026)
+
+    if failure:
+        with pytest.raises(pipeline.SemanticInputError, match=failure):
+            load()
+    else:
+        assert load().coverage == inputs.coverage
+
+
+def test_downstream_depth_retains_concentration(automatic_draft, tmp_path, monkeypatch, capsys):
+    launch, services = automatic_draft
+    assert launch('--fresh', 'one') == 0
+    assert services[-1].status_payload()['status'] == 'ready'
+    raw, _, _ = _synthetic_sources()
+    for row in raw['players']:
+        row['ownership']['averageDraftPosition'] = 170
+    raw['players'][-1]['ownership']['averageDraftPosition'] = 17
+    monkeypatch.setattr(pipeline, 'fetch_espn_player_payload', lambda year: (raw, _espn_manifest(raw)))
+    assert launch('--fresh', 'one') == 0
+    status = services[-1].status_payload()
+    assert status['status'] == 'blocked'
+    capsys.readouterr()
+    assert launch('--record', 'one') == 2
+    record = capsys.readouterr().out
+    assert pipeline.main(['--profile', str(tmp_path / 'one.json'), '--project-root', str(tmp_path)]) == 4
+    for message in (status['error'], record, json.loads(capsys.readouterr().out)['failure_mode']):
+        assert 'Invalid replacement demand for QB' in message
+        assert 'Most frequent ADP 170 · 413/414 eligible (99.8%)' in message
+    assert 'depth' in status['source']
+    assert not (tmp_path / 'runtime').exists()

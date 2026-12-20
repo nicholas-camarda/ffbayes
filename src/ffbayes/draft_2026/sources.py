@@ -426,6 +426,25 @@ def reconcile_current_players(
     return frame.reset_index(drop=True)
 
 
+def adp_summary(frame: pd.DataFrame) -> str:
+    """Count valid values against the full eligible pool, including incomplete rows."""
+    total = len(frame)
+    if 'adp' not in frame:
+        return f'No valid ADP · 0/{total} eligible'
+    values = frame['adp'].map(_number)
+    counts = values[np.isfinite(values) & values.gt(0)].value_counts()
+    if counts.empty:
+        return f'No valid ADP · 0/{total} eligible'
+    count = int(counts.max())
+    modes = counts[counts.eq(count)]
+    if len(modes) > 1:
+        label = f'{len(modes)} ADP values tied · {count}/{total} eligible each'
+    else:
+        value = str(float(modes.index[0])).removesuffix('.0')
+        label = f'Most frequent ADP {value} · {count}/{total} eligible'
+    return f'{label} ({count / total:.1%})'
+
+
 def validated_adp(frame: pd.DataFrame) -> pd.Series:
     if 'adp' not in frame:
         raise SemanticInputError('ADP coverage is missing')
@@ -458,6 +477,7 @@ def validate_source_coverage(
     requirements: CoverageRequirements,
     *,
     as_of: pd.Timestamp | None = None,
+    player_fetched_at: pd.Timestamp | None = None,
 ) -> dict[str, Any]:
     """Validate season, eligibility, positional depth, projections, and ADP."""
     if frame.empty:
@@ -468,7 +488,6 @@ def validate_source_coverage(
         'position',
         'projection_season',
         'eligibility_status',
-        'adp_updated_at',
     }
     missing = required.difference(frame.columns)
     if missing:
@@ -496,8 +515,9 @@ def validate_source_coverage(
         for position, minimum in requirements.minimum_players.items()
         if position_counts.get(position, 0) < minimum
     }
+    failures = []
     if shallow_players:
-        raise SemanticInputError(
+        failures.append(
             f'Current-player coverage is inadequate: {shallow_players}'
         )
 
@@ -518,16 +538,19 @@ def validate_source_coverage(
         if projection_counts.get(position, 0) < minimum
     }
     if shallow_projections:
-        raise SemanticInputError(
+        failures.append(
             f'Projection coverage is inadequate: {shallow_projections}'
         )
 
     if not valid_projection.all():
-        raise SemanticInputError(
+        failures.append(
             'Projection points must be finite for every current player'
         )
 
-    validated_adp(frame)
+    try:
+        validated_adp(frame)
+    except SemanticInputError as exc:
+        failures.append(str(exc))
     top_n = min(requirements.market_top_n, len(frame))
     # The retained coverage-report fields are necessarily complete after the
     # all-player check, including the configured top-market subset.
@@ -539,7 +562,11 @@ def validate_source_coverage(
     )
     if pd.isna(reference_time):
         raise SemanticInputError('ADP validation requires a valid reference timestamp')
-    market_dates = frame['adp_updated_at'].map(
+    player_time = reference_time if player_fetched_at is None else player_fetched_at
+    if pd.isna(player_time) or player_time > reference_time:
+        failures.append('Player fetch must be valid and no later than roster fetch')
+    dates = frame.get('adp_updated_at', pd.Series(pd.NaT, index=frame.index))
+    market_dates = dates.map(
         lambda date: (
             pd.to_datetime(date, errors='coerce', utc=True)
             if isinstance(date, (str, datetime, np.datetime64))
@@ -547,14 +574,18 @@ def validate_source_coverage(
         )
     )
     if market_dates.isna().any():
-        raise SemanticInputError('ADP provenance timestamps are missing or invalid')
-    if market_dates.gt(reference_time).any():
-        raise SemanticInputError('ADP provenance timestamps are in the future')
-    oldest_age = reference_time - market_dates.min()
-    if oldest_age > pd.Timedelta(days=requirements.max_market_age_days):
-        raise SemanticInputError(
-            f'ADP market data is stale by {oldest_age.total_seconds() / 86400:.1f} days'
-        )
+        failures.append('ADP provenance timestamps are missing or invalid')
+    valid_dates = market_dates.dropna()
+    if not valid_dates.empty:
+        if valid_dates.max() > player_time:
+            failures.append('ADP provenance timestamps are in the future relative to player fetch')
+        oldest_age = reference_time - valid_dates.min()
+        if oldest_age > pd.Timedelta(days=requirements.max_market_age_days):
+            failures.append(
+                f'ADP market data is stale (oldest update {oldest_age.total_seconds() / 86400:.1f} days ago)'
+            )
+    if failures:
+        raise SemanticInputError(' · '.join([*failures, adp_summary(frame)]))
 
     return {
         'season': season,

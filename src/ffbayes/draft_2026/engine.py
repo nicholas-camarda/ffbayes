@@ -12,6 +12,7 @@ from ffbayes.draft_2026.decision.roster_value import calculate_marginal_roster_v
 from ffbayes.draft_2026.league import PLAYER_POSITIONS, LeagueProfile
 from ffbayes.draft_2026.sources import (
     SemanticInputError,
+    adp_summary,
     projection_stats,
     validated_adp,
     validated_player_ids,
@@ -19,6 +20,10 @@ from ffbayes.draft_2026.sources import (
 )
 
 VALUED_POSITIONS = PLAYER_POSITIONS
+
+
+class PositionDepthError(SemanticInputError):
+    """The player pool cannot meet the configured roster demand."""
 
 
 def _score_stats(
@@ -98,7 +103,7 @@ def _flex_allocation(
             if index < len(values):
                 candidates.append((float(values.iloc[index]), position))
         if not candidates:
-            raise SemanticInputError(
+            raise PositionDepthError(
                 'Projection depth cannot fill configured FLEX demand'
             )
         _, selected_position = max(candidates)
@@ -133,7 +138,7 @@ def _market_bench_allocation(
                 if math.isfinite(adp):
                     candidates.append((adp, position))
         if not candidates:
-            raise SemanticInputError('Market depth cannot fill configured bench demand')
+            raise PositionDepthError('Market depth cannot fill configured bench demand')
         _, selected_position = min(candidates)
         allocation[selected_position] += 1
     return allocation
@@ -195,7 +200,7 @@ def calculate_replacement_levels(
                 if index < len(series):
                     candidates.append((float(series.iloc[index]), position))
             if not candidates:
-                raise SemanticInputError(
+                raise PositionDepthError(
                     f'Projection depth cannot fill configured {slot_name} demand'
                 )
             _, selected = max(candidates)
@@ -230,7 +235,7 @@ def calculate_replacement_levels(
         if required_count <= 0:
             continue
         if len(values) <= required_count:
-            raise SemanticInputError(
+            raise PositionDepthError(
                 f'Invalid replacement demand for {position}: need depth beyond '
                 f'{required_count}, found {len(values)}'
             )
@@ -354,8 +359,11 @@ def build_draft_board(
 ) -> pd.DataFrame:
     """Build a league-specific board with no missing-input substitutions."""
     adp = validated_adp(players)
-    scored = score_projections(players.assign(adp=adp), profile)
-    replacement = calculate_replacement_levels(scored, profile)
+    try:
+        scored = score_projections(players.assign(adp=adp), profile)
+        replacement = calculate_replacement_levels(scored, profile)
+    except SemanticInputError as exc:
+        raise type(exc)(f'{exc} · {adp_summary(players)}') from exc
     frame = scored.copy()
     # Positions with no configured roster demand are retained for diagnostics,
     # but have a zero replacement baseline instead of making no-K/no-DST

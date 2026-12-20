@@ -17,6 +17,9 @@ from ffbayes.draft_2026.dashboard_app import (
 from ffbayes.draft_2026.pipeline import FreshInputs
 
 players = _players()
+if os.environ.get('FFBAYES_FIXTURE_ONE_OUTLIER') == '1':
+    players['adp'] = 10.5
+    players.loc[0, 'adp'] = 11.0
 players['pro_team_id'] = [14 if i % 2 else 17 for i in range(len(players))]
 players.loc[players['name'].eq('WR 100'), 'name'] = "Renée O’Neil"
 players.loc[players['name'].eq('RB 80'), 'name'] = "Alex Taylor"

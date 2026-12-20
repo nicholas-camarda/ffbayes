@@ -455,3 +455,49 @@ def test_weekly_validation_runs_only_for_reconciled_bonus_scoring(
     else:
         with pytest.raises(SemanticInputError, match=bonus_error):
             score_projections(eligible, profile)
+
+
+@pytest.mark.parametrize(('values', 'expected'), [
+    ([10, 10, 30], 'Most frequent ADP 10 · 2/3 eligible (66.7%)'),
+    ([30, 20, 10], '3 ADP values tied · 1/3 eligible each (33.3%)'),
+    ([10, 10, float('inf')], 'Most frequent ADP 10 · 2/3 eligible (66.7%)'),
+    ([None, 0, -1], 'No valid ADP'),
+    (None, 'ADP coverage is missing'),
+])
+def test_combined_market_failures(values, expected):
+    frame = _market_frame()
+    if values is None:
+        del frame['adp']
+    else:
+        frame['adp'] = values
+    frame['adp_updated_at'] = ['bad', '2026-08-01', '2026-09-01']
+    with pytest.raises(SemanticInputError) as error:
+        validate_source_coverage(
+            frame, 2026, CoverageRequirements.production(), as_of=pd.Timestamp('2026-08-22')
+        )
+    for detail in ('Current-player coverage', 'Projection coverage', expected,
+                   'stale', 'future', 'missing or invalid'):
+        assert detail in str(error.value)
+
+
+def test_missing_market_dates_with_flat_values():
+    frame = _market_frame().drop(columns='adp_updated_at')
+    frame['adp'] = 5
+    with pytest.raises(SemanticInputError) as error:
+        _validate_market(frame)
+    assert 'flat' in str(error.value) and 'timestamps' in str(error.value)
+
+
+def test_age_limit_uses_roster_fetch_after_player_fetch():
+    frame = _market_frame()
+    fetched = pd.Timestamp(frame['adp_updated_at'][0])
+    requirements = CoverageRequirements({}, {}, 1, 1, 7)
+    boundary = fetched + pd.Timedelta(days=7)
+    assert validate_source_coverage(
+        frame, 2026, requirements, as_of=boundary, player_fetched_at=fetched
+    ) == _validate_market(frame)
+    with pytest.raises(SemanticInputError, match='stale'):
+        validate_source_coverage(
+            frame, 2026, requirements, as_of=boundary + pd.Timedelta(seconds=1),
+            player_fetched_at=fetched,
+        )
