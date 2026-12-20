@@ -94,6 +94,13 @@ def validate_as_of_inputs(
                 )
 
 
+def evaluation_digest(value: Any) -> str:
+    canonical = json.dumps(
+        value, sort_keys=True, separators=(',', ':'), allow_nan=False, default=str
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
 def evaluation_manifest(
     *,
     cutoff: str | None,
@@ -143,13 +150,6 @@ def evaluation_manifest(
     row_values = [dict(row) for row in rows]
     if cutoff:
         validate_as_of_inputs(row_values, cutoff)
-    canonical = json.dumps(
-        {'profile': dict(profile), 'rows': row_values, 'sources': source_values},
-        sort_keys=True,
-        separators=(',', ':'),
-        allow_nan=False,
-        default=str,
-    )
     return {
         'version': version,
         'season': season,
@@ -158,7 +158,9 @@ def evaluation_manifest(
         if cutoff
         else 'synthetic_unverified',
         'seed': int(seed),
-        'input_sha256': hashlib.sha256(canonical.encode('utf-8')).hexdigest(),
+        'input_sha256': evaluation_digest(
+            {'profile': dict(profile), 'rows': row_values, 'sources': source_values}
+        ),
         'source_manifests': source_values,
         # Keep the result reproducible.  Wall-clock generation time would make
         # equivalent input/output manifests differ without adding evidence.

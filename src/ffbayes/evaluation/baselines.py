@@ -9,6 +9,7 @@ championship probability.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +35,11 @@ from ffbayes.draft_2026.sources import (
     validated_player_ids,
 )
 from ffbayes.evaluation import static_v1
-from ffbayes.evaluation.rolling import evaluation_manifest, validate_as_of_inputs
+from ffbayes.evaluation.rolling import (
+    evaluation_digest,
+    evaluation_manifest,
+    validate_as_of_inputs,
+)
 from ffbayes.storage import publish
 
 BASELINE_EVALUATION_VERSION = 'fair-baselines-v1'
@@ -245,7 +250,11 @@ def simulate_snake_draft(
     opponent_policy: str = 'adp',
 ) -> DraftSimulation:
     """Run one deterministic legal snake draft for a named baseline policy."""
-    frame = _validate_players(players)
+    # Fix reduction order as well as final ties for every policy, including
+    # floating-point roster sums. Caller index labels are not player identity.
+    frame = _validate_players(players).reset_index(drop=True).sort_values(
+        'espn_id', ignore_index=True
+    )
     if 'projection_stats' in frame:
         scored = score_projections(frame, profile)
         if not np.allclose(
@@ -308,7 +317,8 @@ def simulate_snake_draft(
                 raise EvaluationInputError(str(exc)) from exc
             eligible = available['espn_id'].astype(int)
             scored_values = values.loc[eligible].sort_values(
-                ['roster_feasible', 'marginal_usable_points'], ascending=[False, False]
+                ['roster_feasible', 'marginal_usable_points', 'espn_id'],
+                ascending=[False, False, True],
             )
             ranked = [int(value) for value in scored_values.index]
         elif team_policy == 'ffbayes_live':
@@ -455,17 +465,20 @@ def evaluate_baselines(
         raise EvaluationInputError(
             'verified as-of evaluation requires source_manifests with timestamps and hashes'
         )
+    policies = tuple(policies)
+    if not policies:
+        raise EvaluationInputError('evaluation requires at least one focal policy')
+    rows = frame.to_dict(orient='records')
+    profile_data = profile.to_dict()
     manifest = evaluation_manifest(
         cutoff=cutoff,
         season=profile.season,
         source_manifests=source_values,
-        rows=frame.to_dict(orient='records'),
-        profile=profile.to_dict(),
+        rows=rows,
+        profile=profile_data,
         seed=seed,
         version=BASELINE_EVALUATION_VERSION,
     )
-    import hashlib
-
     code_root = Path(__file__).resolve().parents[1]
     code_digest = hashlib.sha256()
     for code_path in sorted(code_root.rglob('*.py')):
@@ -474,6 +487,12 @@ def evaluate_baselines(
     manifest.update(
         {
             'code_sha256': code_digest.hexdigest(),
+            'profile_sha256': evaluation_digest(profile_data),
+            # Canonical JSON sorts mapping keys, but replacement demand can
+            # depend on the processing order of overlapping slot groups.
+            'slot_groups': profile.slot_groups(),
+            'players_sha256': evaluation_digest(sorted(rows, key=lambda row: row['espn_id'])),
+            'source_manifests_sha256': evaluation_digest(source_values),
             'policies': list(policies),
             'focal_team': focal_team
             if focal_team is not None
@@ -484,6 +503,15 @@ def evaluate_baselines(
             'seed_effect': 'reserved_no_random_sampling',
         }
     )
+    # The legacy input digest retains submitted row order. Exclude it from
+    # comparison identity so that permutations remain directly comparable.
+    manifest['comparison_sha256'] = evaluation_digest({
+        key: manifest[key] for key in (
+            'version', 'cutoff', 'seed', 'policies', 'opponent_policy', 'focal_team',
+            'tie_break', 'metric_scope', 'code_sha256', 'profile_sha256',
+            'players_sha256', 'source_manifests_sha256', 'slot_groups',
+        )
+    })
     simulations = tuple(
         simulate_snake_draft(
             frame,
@@ -499,11 +527,13 @@ def evaluate_baselines(
 
 
 def _load_json_input(
-    path: Path,
+    raw: bytes,
 ) -> tuple[pd.DataFrame, LeagueProfile, list[dict[str, Any]], str | None]:
-    value = json.loads(path.read_text(encoding='utf-8'))
+    value = json.loads(raw.decode('utf-8'))
     if not isinstance(value, Mapping):
         raise EvaluationInputError('evaluation input must be a JSON object')
+    if 'profile' in value and 'league_profile' in value and value['profile'] != value['league_profile']:
+        raise EvaluationInputError('conflicting evaluation profiles')
     profile_value = value.get('profile') or value.get('league_profile')
     if not isinstance(profile_value, Mapping):
         raise EvaluationInputError('evaluation input requires profile')
@@ -542,7 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    frame, profile, manifests, cutoff = _load_json_input(args.input)
+    raw = args.input.read_bytes()
+    frame, profile, manifests, cutoff = _load_json_input(raw)
     result = evaluate_baselines(
         frame,
         profile,
@@ -563,8 +594,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         opponent_policy=args.opponent_policy,
         synthetic=args.synthetic,
     )
+    report = result.to_dict()
+    report['manifest']['input_file_sha256'] = hashlib.sha256(raw).hexdigest()
     try:
-        publish(args.output, json.dumps(result.to_dict(), indent=2, sort_keys=True), create_parents=True)
+        publish(args.output, json.dumps(report, indent=2, sort_keys=True), create_parents=True)
     except OSError as exc:
         print(json.dumps({'status': 'blocked', 'error': f'Choose a new writable output file: {args.output}. {exc}'}))
         return 2

@@ -379,6 +379,16 @@ def test_asof_report_validates_declared_provenance_without_inventing_it():
         source_manifests=[source],
     )
     assert result.manifest['temporal_status'] == 'declared_timestamps_validated'
+    changed = evaluate_baselines(
+        frame,
+        profile(),
+        policies=['adp'],
+        cutoff='2026-08-22T00:00:00Z',
+        source_manifests=[dict(source, sha256='b' * 64)],
+    )
+    assert result.simulations == changed.simulations
+    assert result.manifest['source_manifests_sha256'] != changed.manifest['source_manifests_sha256']
+    assert result.manifest['comparison_sha256'] != changed.manifest['comparison_sha256']
     source['season'] = 2025
     with pytest.raises(TemporalLeakageError, match='season'):
         evaluate_baselines(
