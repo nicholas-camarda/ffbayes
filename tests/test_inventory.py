@@ -184,3 +184,13 @@ def test_read_only_and_changed_or_interrupted_read(tmp_path, monkeypatch, capsys
         monkeypatch.setattr(audit, 'inventory', fake)
         assert audit.main() == 2
         assert json.loads(capsys.readouterr().out) == {'error': code}
+
+
+def test_case_distinct_unused_columns_are_ignored():
+    assert report(DATED + ',X,Y', header=HEADER + ',Position,position') == report(DATED)
+
+
+@pytest.mark.parametrize('extra', ['Position,Position', 'adp,ADP', 'playerid,x', ' Opp ,x'])
+def test_duplicate_or_competing_headers(extra):
+    with pytest.raises(audit.InventoryError, match='invalid_header'):
+        report(DATED + ',X,Y', header=HEADER + ',' + extra)

@@ -146,7 +146,9 @@ PYTHONPATH=src python -m ffbayes.evaluation.inventory --input games.csv
 
 The command reads one file and prints aggregate JSON. Required columns are
 `Season,PlayerID,Tm,G#,Date,Opp,FantPt,FantPtPPR`. Only lowercase `adp` is
-optional for the audit. Extra columns are ignored. Blank or duplicate headers,
+optional for the audit. Unused columns may differ by case, such as
+`Position` and `position`. Exact duplicates anywhere and competing names for
+consumed fields (ignoring case and surrounding spaces) fail. Blank headers,
 wrong row widths, empty input, invalid four-digit seasons and detected file
 changes during reading stop the report with an error code and exit status 2.
 A syntactically complete partial export can still pass.

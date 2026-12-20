@@ -156,12 +156,15 @@ class _Season:
 def inventory(stream: TextIO) -> dict:
     reader = csv.reader(stream, strict=True)
     header = next(reader, [])
-    names = {name.strip().casefold() for name in header}
+    consumed = {name.casefold() for name in _REQUIRED | {'adp'}}
+    names = [name.strip().casefold() for name in header]
+    aliases = [name for name in names if name in consumed]
     if (
         not _REQUIRED.issubset(header)
         or '' in names
         or any('\0' in name for name in header)
-        or len(names) != len(header)
+        or len(set(header)) != len(header)
+        or len(set(aliases)) != len(aliases)
         or ('adp' in names and 'adp' not in header)
     ):
         raise InventoryError('invalid_header')
