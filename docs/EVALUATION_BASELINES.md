@@ -98,7 +98,11 @@ For repeat comparisons, retain the report and the exact input file.
   together with the profile and source declarations.
 - `comparison_sha256` binds the requested policy names and order, opponent,
   focal team, seed, cutoff, evaluation version, tie rule, metric scope and
-  ordered slot groups. It includes `profile_sha256`, `players_sha256` (normalized
+  ordered slot groups and effective scoring keys for each position. Overrides
+  replace weights in place and append new keys in their supplied order.
+  Floating-point sums can change with that order. If both `profile` and
+  `league_profile` appear, their contents and these orders must agree.
+  The comparison includes `profile_sha256`, `players_sha256` (normalized
   rows sorted by signed ID), `source_manifests_sha256` (ordered declarations)
   and `code_sha256` (package Python files). Reordering player rows changes the
   file and ordered input digests while preserving comparison identity.

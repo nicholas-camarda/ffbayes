@@ -215,3 +215,88 @@ def test_frozen_aliases_do_not_rank_with_live_board(monkeypatch):
         frame, profile, policy='legacy_ffbayes', opponent_policy='current_ffbayes'
     )
     assert [p.player_id for p in sim.picks] == [1, 2, 3, 4, 11, 12, 21, 22]
+
+
+def scoring_case(override):
+    data = json.loads(EXAMPLE.read_bytes())
+    profile = data['profile']
+    profile.update(roster_slots=dict(QB=1, RB=0, WR=0, TE=0, FLEX=0), bench_slots=0)
+    keys = dict(a=1, b=1, c=1)
+    reverse = dict(reversed(keys.items()))
+    if override:
+        profile['scoring_overrides'] = {'QB': keys}
+        other = dict(profile, scoring_overrides={'QB': reverse})
+    else:
+        profile['scoring_items'] = keys
+        other = dict(profile, scoring_items=reverse)
+    rows = data['players'][:3]
+    for row, stats in zip(rows, [(0.6, 0, 0), (0.1, 0.2, 0.3), (0.4, 0, 0)]):
+        row.update(
+            projection_stats=dict(zip(keys, stats)),
+            projected_points=0.4 if row['espn_id'] == 3 else 0.6,
+            adp=2 if row['espn_id'] == 3 else 1,
+        )
+    return profile, other, rows
+
+
+@pytest.mark.parametrize('override', [False, True])
+def test_effective_scoring_order_changes_comparison(override):
+    first, second, rows = scoring_case(override)
+
+    def run(data):
+        return baselines.evaluate_baselines(
+            pd.DataFrame(rows),
+            LeagueProfile.from_mapping(data),
+            policies=['provider_projection'],
+            synthetic=True,
+        )
+
+    forward, backward = run(first), run(second)
+    # Python 3.10 sums left to right. Newer runtimes can use compensated sums.
+    expected = 2 if sum([0.1, 0.2, 0.3]) > 0.6 else 1
+    assert forward.simulations[0].picks[0].player_id == expected
+    assert backward.simulations[0].picks[0].player_id == 1
+    assert (
+        forward.manifest['comparison_sha256'] != backward.manifest['comparison_sha256']
+    )
+    assert run(dict(reversed(first.items()))) == forward
+    if override:
+        # Replacing an existing key never moves it behind appended keys.
+        early = run(dict(first, scoring_overrides={'QB': dict(x=2, a=1, b=1, c=1)}))
+        late = run(dict(first, scoring_overrides={'QB': dict(a=1, b=1, c=1, x=2)}))
+        assert early == late
+        assert early.manifest['scoring_key_order']['QB'] == ['x', 'a', 'b', 'c']
+        assert early.manifest['scoring_key_order']['WR'] == ['x']
+
+
+@pytest.mark.parametrize('case', ['base', 'override', 'overlap'])
+def test_conflicting_profile_order(case, tmp_path):
+    first, second, rows = scoring_case(case == 'override')
+    if case == 'overlap':
+        slots = dict(FLEX=['RB', 'WR'], SUPERFLEX=['QB', 'RB', 'WR'])
+        first.update(
+            roster_slots=dict(QB=0, RB=0, WR=0, TE=0, FLEX=1, SUPERFLEX=1),
+            slot_eligibility=slots,
+        )
+        second = dict(first, slot_eligibility=dict(reversed(slots.items())))
+        rows = json.loads(EXAMPLE.read_bytes())['players']
+        first['scoring_items'] = second['scoring_items'] = {'x': 1}
+    source = tmp_path / 'input.json'
+    target = tmp_path / 'out.json'
+    data = dict(profile=first, league_profile=second, players=rows)
+    args = [
+        '--input',
+        str(source),
+        '--output',
+        str(target),
+        '--synthetic',
+        '--policy',
+        'adp',
+    ]
+    source.write_text(json.dumps(data))
+    with pytest.raises(baselines.EvaluationInputError, match='conflicting'):
+        baselines.main(args)
+    assert not target.exists()
+    data['league_profile'] = dict(reversed(first.items()))
+    source.write_text(json.dumps(data))
+    assert baselines.main(args) == 0

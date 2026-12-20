@@ -21,7 +21,7 @@ import pandas as pd
 from ffbayes.draft_2026.decision.lineup import optimize_lineup
 from ffbayes.draft_2026.decision.roster_value import calculate_marginal_roster_value
 from ffbayes.draft_2026.engine import build_draft_board, score_projections
-from ffbayes.draft_2026.league import LeagueProfile
+from ffbayes.draft_2026.league import PLAYER_POSITIONS, LeagueProfile
 from ffbayes.draft_2026.rules import (
     RosterRulesError,
     league_can_complete,
@@ -423,6 +423,18 @@ def simulate_snake_draft(
     )
 
 
+def _profile_order(profile: LeagueProfile) -> dict[str, Any]:
+    """Preserve operational order lost by mapping equality and sorted JSON."""
+    return {
+        'slot_groups': profile.slot_groups(),
+        # Both scorers replace weights in place and append only new keys.
+        'scoring_key_order': {
+            position: list(profile.scoring_items | profile.scoring_overrides.get(position, {}))
+            for position in PLAYER_POSITIONS
+        },
+    }
+
+
 def evaluate_baselines(
     players: pd.DataFrame,
     profile: LeagueProfile,
@@ -488,9 +500,7 @@ def evaluate_baselines(
         {
             'code_sha256': code_digest.hexdigest(),
             'profile_sha256': evaluation_digest(profile_data),
-            # Canonical JSON sorts mapping keys, but replacement demand can
-            # depend on the processing order of overlapping slot groups.
-            'slot_groups': profile.slot_groups(),
+            **_profile_order(profile),
             'players_sha256': evaluation_digest(sorted(rows, key=lambda row: row['espn_id'])),
             'source_manifests_sha256': evaluation_digest(source_values),
             'policies': list(policies),
@@ -509,7 +519,7 @@ def evaluate_baselines(
         key: manifest[key] for key in (
             'version', 'cutoff', 'seed', 'policies', 'opponent_policy', 'focal_team',
             'tie_break', 'metric_scope', 'code_sha256', 'profile_sha256',
-            'players_sha256', 'source_manifests_sha256', 'slot_groups',
+            'players_sha256', 'source_manifests_sha256', 'slot_groups', 'scoring_key_order',
         )
     })
     simulations = tuple(
@@ -532,12 +542,14 @@ def _load_json_input(
     value = json.loads(raw.decode('utf-8'))
     if not isinstance(value, Mapping):
         raise EvaluationInputError('evaluation input must be a JSON object')
-    if 'profile' in value and 'league_profile' in value and value['profile'] != value['league_profile']:
-        raise EvaluationInputError('conflicting evaluation profiles')
-    profile_value = value.get('profile') or value.get('league_profile')
+    profile_value = value.get('profile', value.get('league_profile'))
     if not isinstance(profile_value, Mapping):
         raise EvaluationInputError('evaluation input requires profile')
     profile = LeagueProfile.from_mapping(profile_value)
+    if 'profile' in value and 'league_profile' in value:
+        alias = value['league_profile']
+        if alias != profile_value or _profile_order(LeagueProfile.from_mapping(alias)) != _profile_order(profile):
+            raise EvaluationInputError('conflicting evaluation profiles')
     rows = value.get('players')
     if not isinstance(rows, list) or not rows:
         raise EvaluationInputError('evaluation input requires a non-empty players list')
