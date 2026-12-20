@@ -81,10 +81,33 @@ PYTHONPATH=src python -m ffbayes.evaluation.baselines \
 
 Synthetic reports carry `synthetic_unverified` and cannot claim as-of provenance.
 All reports contain policy settings, focal team, code and input digests, and full
-pick histories. Team indices are zero-based. Ties use stable player IDs;
+pick histories. Team indices are zero-based. For either side, equal policy
+ranking keys resolve to the lowest signed player ID. The harness also orders
+players by ID before scoring to stabilize floating-point sums.
+`legacy_ffbayes` selects the same frozen rank as `current_ffbayes`, with the
+requested name preserved in the report.
+
 `--seed` is reserved metadata, and repeated seeds do not create independent
 trials in this deterministic harness. Do not interpret projected utility gains
 as a demonstrated advantage over platform autodraft or as championship odds.
+
+For repeat comparisons, retain the report and the exact input file.
+
+- `input_file_sha256` hashes the bytes parsed by the CLI. In-memory calls omit
+  it. The existing `input_sha256` hashes normalized rows in submitted order
+  together with the profile and source declarations.
+- `comparison_sha256` binds the requested policy names and order, opponent,
+  focal team, seed, cutoff, evaluation version, tie rule, metric scope and
+  ordered slot groups and effective scoring keys for each position. Overrides
+  replace weights in place and append new keys in their supplied order.
+  Floating-point sums can change with that order. If both `profile` and
+  `league_profile` appear, their contents and these orders must agree.
+  The comparison includes `profile_sha256`, `players_sha256` (normalized
+  rows sorted by signed ID), `source_manifests_sha256` (ordered declarations)
+  and `code_sha256` (package Python files). Reordering player rows changes the
+  file and ordered input digests while preserving comparison identity.
+  These hashes cannot authenticate a provider's original files or establish
+  that two environments have identical dependencies.
 
 `current_ffbayes` is a compatibility name for the independent static VOR/ADP
 rank in `evaluation/static_v1.py`. Its formula matches conventional legacy
