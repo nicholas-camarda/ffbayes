@@ -182,3 +182,61 @@ No season is selected, joined, used for fitting or weighted.
   One dated row and two identical undated candidates give one possible pair,
   one excess row and three ambiguous rows. No row is chosen or removed.
   Resolve identity conflicts and explain unmatched records before joining.
+
+## Synthetic forecast and timing replay
+
+Run from the checkout with the project environment active.
+
+```bash
+PYTHONPATH=src python -m ffbayes.evaluation.synthetic_forecasts
+```
+
+The command prints JSON. In Python, call
+`ffbayes.evaluation.synthetic_forecasts.evaluate_synthetic()` for the same
+report with UTC datetime objects. Both replay only four built-in examples
+marked `synthetic_unverified`. The two three-team and two four-team snake
+drafts use one RB, one WR and one DST per team. Each artificial season has
+one draft and one extra undrafted player. Teams and picks start at one.
+The fixture calendar closes on February 1 of the following year.
+
+Use `fixtures` to trace each observation by draft and signed player ID.
+A single snapshot fixes rules, league-point projections and market together
+within seven days through cutoff, strictly before pick one. Outcomes use
+the same toy point units. These declarations cannot verify publication time,
+scoring provenance, actual roster rules or season completeness. The replay
+checks the entire planned batch before scoring, including unique pick
+histories, owner schedules, increasing times and full legal rosters.
+
+- **Points.** Each forecast enters `errors` once, including undrafted players.
+  In `points`, compare mean projected minus actual points with mean absolute
+  error by format, position and ADP round. Round one includes ADP through
+  team count, round two through twice team count, and so on. A projection
+  of 90 and outcome of 100 give −10 signed and 10 absolute. Keep injuries
+  and confirmed absences in season totals. A missed season has an explicit
+  zero. An unverified outcome has a missing value, contributes to `missing`
+  and stays outside both means. A missing record fails the fixture.
+- **Timing.** Check `turns` for adjacent picks and each manager's last pick.
+  Both contribute no timing rows. For every other turn, `timing` includes
+  all players still on the board except the current selection, regardless
+  of roster fit. At pick 2 with next pick 5, picks 3 and 4 can remove a
+  player. Selection at 5 or later and going undrafted count as survival.
+  The baseline predicts survival for ADP at least 5. The [live curve](METRIC_REFERENCE.md#adp-timing)
+  still ignores survival so far. Only the evaluated pool accounts for it.
+- **Calibration and loss.** In `horizons`, compare mean `live` and `baseline`
+  with the `observed` survival fraction by format and number of intervening
+  opponent picks. For example, 0.6 predicted versus 0.4 observed overstates
+  survival by 20 percentage points in that group. The calibration tables
+  split these comparisons by unrounded live probability below versus at
+  least 35%, or by baseline prediction. Brier scores average squared
+  probability errors on the same rows. Predicting 0.6 for a player who
+  disappears costs 0.36. Lower is better.
+
+Means weight scored rows equally. Inspect `drafts` and each metric's
+`_by_draft` values for variation across the examples. Repeated turns and
+players share outcomes, and the paired toy drafts share construction.
+There are too few drafts and no independent sample for inferential intervals.
+No fitting or threshold selection occurs. These arithmetic checks provide
+no evidence of real forecast performance or reason to change the heuristic.
+Real evaluation would require independently verified pre-draft inputs and
+complete season outcomes, with whole later drafts held out and any tuning
+confined to earlier periods.
