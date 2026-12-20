@@ -780,6 +780,7 @@ def load_fresh_inputs(season: int) -> FreshInputs:
     players = reconcile_current_players(espn, roster, season)
     coverage = validate_source_coverage(
         players, season, CoverageRequirements.production(),
+        player_fetched_at=_source_timestamp(source_manifest['fetched_at']),
         as_of=_source_timestamp(roster_manifest['fetched_at']),
     )
     return FreshInputs(
@@ -816,6 +817,7 @@ def _read_input_snapshot(value: Any, season: int) -> FreshInputs:
     players = reconcile_current_players(parse_espn_player_payload(payload, season), roster, season)
     coverage = validate_source_coverage(
         players, season, CoverageRequirements.production(),
+        player_fetched_at=_source_timestamp(source['fetched_at']),
         as_of=_source_timestamp(roster_manifest['fetched_at']),
     )
     if (

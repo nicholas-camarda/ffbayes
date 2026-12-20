@@ -28,7 +28,7 @@ from ffbayes.draft_2026.browser_assets import load_assets
 from ffbayes.draft_2026.browser_assets import render_dashboard as _dashboard_html
 from ffbayes.draft_2026.decision.lineup import optimize_lineup
 from ffbayes.draft_2026.draft_state import DraftAction, DraftState
-from ffbayes.draft_2026.engine import build_draft_board
+from ffbayes.draft_2026.engine import PositionDepthError, build_draft_board
 from ffbayes.draft_2026.league import LeagueProfile, LeagueProfileError
 from ffbayes.draft_2026.pipeline import (
     PROJECT_ROOT,
@@ -46,7 +46,7 @@ from ffbayes.draft_2026.pipeline import (
     project_directory,
     save_input_snapshot,
 )
-from ffbayes.draft_2026.sources import SemanticInputError
+from ffbayes.draft_2026.sources import SemanticInputError, adp_summary
 from ffbayes.storage import check_directory, private_directory, publish
 
 
@@ -575,6 +575,7 @@ class DashboardService:
             'season': self.season,
             'can_save_draft': self.can_save_draft,
             'coverage': self.fresh_inputs.coverage,
+            'adp_summary': adp_summary(self.fresh_inputs.players),
             'source_manifests': [
                 self.fresh_inputs.source_manifest,
                 self.fresh_inputs.roster_manifest,
@@ -1172,12 +1173,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                             raise DashboardBlockedError(f'Saved draft at {checkpoint}. Use --resume.')
                         if args.resume:
                             _require_private_file(checkpoint)
-                    if args.record:
-                        private_directory(package.parent)
-                        private_directory(checkpoint_root)
-                    else:
+                    if args.resume:
                         _require_private_file(package)
-                if args.input_snapshot or args.save_input_snapshot:
+                if args.record:
+                    check_directory(output_root)
+                elif args.input_snapshot or args.save_input_snapshot:
                     private_directory(output_root)
                 if args.save_input_snapshot:
                     check_directory(args.save_input_snapshot.parent)
@@ -1214,8 +1214,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         build_draft_board(fresh_inputs.players, profile)
                 except SemanticInputError as exc:
                     blocked_error = f'{type(exc).__name__}: {exc}'
+                    depth_error = isinstance(exc, PositionDepthError)
                     blocked_details = {
-                        'source': 'local league profile scoring configuration',
+                        'source': 'position depth and league demand' if depth_error
+                        else 'local league profile scoring configuration',
                         'failure_mode': str(exc),
                         'external_dependency': False,
                         'pipeline_dependencies': [
@@ -1224,12 +1226,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                             'dashboard payload',
                         ],
                         'resolution': (
+                            'check player depth, ADP distribution and configured roster demand'
+                            if depth_error else
                             'supply scoring rules compatible with the current '
                             'public projection statistic IDs'
                         ),
                     }
                 if blocked_error is None and args.save_input_snapshot is not None:
                     try:
+                        if args.record:
+                            private_directory(package.parent)
+                            private_directory(checkpoint_root)
+                            private_directory(output_root)
                         fresh_inputs = save_input_snapshot(args.save_input_snapshot, fresh_inputs, args.year)
                     except (OSError, ValueError, SemanticInputError) as exc:
                         blocked_error = f'Could not save local input snapshot: {exc}'

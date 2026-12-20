@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from ffbayes.draft_2026.league import LeagueProfile
-from ffbayes.evaluation import baselines
+from ffbayes.evaluation import baselines, rolling
 
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/evaluation_synthetic.json'
 NAMES = (
@@ -300,3 +300,90 @@ def test_conflicting_profile_order(case, tmp_path):
     data['league_profile'] = dict(reversed(first.items()))
     source.write_text(json.dumps(data))
     assert baselines.main(args) == 0
+
+
+INSTANT = '2026-08-22T12:00:00Z'
+OFFSET = '2026-08-22T08:00:00-04:00'
+
+
+def declared_input():
+    data = json.loads(EXAMPLE.read_bytes())
+    data['cutoff'] = INSTANT
+    data['source_manifests'] = [dict(
+        source='fixture', schema_version='v1', season=data['profile']['season'],
+        row_count=999, sha256='a' * 64, published_at=INSTANT, fetched_at=OFFSET,
+        as_of='2026-08-21T00:00:00Z',
+    )]
+    for row in data['players']:
+        row.update(projection_season=data['profile']['season'], projection_as_of=OFFSET,
+                   adp_as_of=INSTANT, adp_updated_at=OFFSET)
+    return data
+
+
+def run_declared(data):
+    frame, profile, sources, cutoff = baselines._load_json_input(json.dumps(data).encode())
+    return baselines.evaluate_baselines(
+        frame, profile, policies=['adp'], source_manifests=sources, cutoff=cutoff
+    )
+
+
+@pytest.mark.parametrize(('field', 'bad'), [
+    ('source', ' '), ('source', None), ('schema_version', 1), ('schema_version', ''),
+    ('season', 2026.5), ('row_count', True), ('row_count', 1.5), ('row_count', '5'),
+    ('published_at', '2026-08-22'), ('fetched_at', '2026-08-22T11:59:59Z'),
+    ('as_of', '2026-08-21T10:00:00'), ('as_of', '2026-08-21X10:00:00Z'),
+])
+def test_bad_declaration(field, bad):
+    data = declared_input()
+    data['source_manifests'][0][field] = bad
+    with pytest.raises(ValueError, match=field):
+        run_declared(data)
+
+
+def test_equivalent_instants_and_larger_source_pool():
+    data = declared_input()
+    data['as_of'] = data['evaluation_cutoff'] = OFFSET
+    assert run_declared(data).manifest['temporal_status'] == 'declared_timestamps_validated'
+
+
+@pytest.mark.parametrize('bad', ['duplicate', 'future', 'naive', 'alias', 'as_of', 'row time'])
+def test_conflicting_declarations(bad):
+    data = declared_input()
+    if bad == 'duplicate':
+        data['source_manifests'].append(dict(data['source_manifests'][0], source=' Fixture '))
+    elif bad == 'future':
+        data['players'][0]['adp_updated_at'] = '2026-08-22T12:00:01Z'
+    elif bad == 'naive':
+        data['cutoff'] = '2026-08-22T12:00:00'
+    elif bad == 'as_of':
+        data['as_of'] = '2026-08-22T11:00:00Z'
+    elif bad == 'alias':
+        data['evaluation_cutoff'] = '2026-08-22T11:00:00Z'
+    else:
+        for row in data['players']:
+            row.update(published_at=INSTANT, fetched_at='2026-08-22T10:00:00Z')
+    with pytest.raises(ValueError):
+        run_declared(data)
+
+
+def test_duplicate_json_key_before_last_value_wins():
+    raw = json.dumps(declared_input()).replace('"row_count":', '"row_count": false, "row_count":')
+    with pytest.raises(ValueError, match='row_count'):
+        baselines._load_json_input(raw.encode())
+
+
+def test_custom_times_cannot_hide_future_market_update():
+    row = declared_input()['players'][0]
+    row['adp_updated_at'] = '2026-08-22T12:00:00.000001Z'
+    with pytest.raises(rolling.TemporalLeakageError, match='adp_updated_at'):
+        rolling.validate_as_of_inputs([row], INSTANT, timestamp_fields=('other',))
+
+
+def test_duplicate_player_time_column():
+    data = declared_input()
+    frame, profile, sources, cutoff = baselines._load_json_input(json.dumps(data).encode())
+    frame.insert(0, 'adp_as_of', '2026-08-23T00:00:00Z', allow_duplicates=True)
+    with pytest.raises(baselines.EvaluationInputError, match='duplicate'):
+        baselines.evaluate_baselines(
+            frame, profile, policies=['adp'], source_manifests=sources, cutoff=cutoff
+        )

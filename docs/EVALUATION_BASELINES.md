@@ -71,6 +71,17 @@ As-of mode requires a cutoff, source manifests, and per-row `projection_as_of`
 and `adp_as_of`. This validates declared timestamps; it does not independently
 prove a provider's historical publication time or authenticate a source hash.
 
+Use ISO timestamps with an explicit zone (`Z` or `±HH:MM`). For example,
+`08:00:00-04:00` on the cutoff date above is exactly noon UTC. Fetch must
+follow or coincide with publication. Every declared time, including a
+separate `adp_updated_at`, must be at or before cutoff. Repeated cutoff
+declarations (`evaluation_cutoff`, `cutoff_at` or top-level `as_of`) must
+agree on the instant. A source's own `as_of` can differ from publication.
+Source and schema names require
+nonblank text. Each source appears once, ignoring surrounding whitespace
+and case. Season and source row count are positive JSON integers. A source
+may contain more rows than the derived pool. Duplicate JSON keys are invalid.
+
 To check the mechanics without historical data, run the included example.
 
 ```bash

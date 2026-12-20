@@ -187,6 +187,18 @@ require their original application version for historical operation.
 - Output/provenance digests that connect the board to the current inputs,
   profile, runtime state, and code revision.
 
+**Data health** separates ADP completeness from concentration. For example,
+289 of 290 eligible players at ADP 10.5 (99.7%) leaves little market
+differentiation even with 100% coverage. A fully flat feed blocks the board.
+Partial ties have no rejection threshold. Tied leaders show their shared
+frequency. Blocked reports count only finite positive values toward the
+most frequent ADP and keep all eligible players in the denominator.
+
+ESPN `ownership.date` is an update proxy. It cannot establish when ADP was
+published. Fresh collection and offline replay require updates at or before
+the player fetch, followed by the roster fetch at the same instant or later.
+Age is measured at roster fetch, including during replay.
+
 If **Blocked** names ESPN or nflverse, check connectivity, season and the reported
 field. Retry fresh preview once the source is available. During a recorded
 draft, resume with the matching original package and verify the last pick.
